@@ -23,7 +23,7 @@ COPY --from=server /rustmesh /usr/local/bin/rustmesh
 USER rustmesh
 ENV RUSTMESH_DATA_DIR=/data
 VOLUME /data
-EXPOSE 7400 7401
+EXPOSE 7400 7401 7402/udp
 HEALTHCHECK --interval=10s --timeout=5s --start-period=40s CMD ["rustmesh", "healthcheck"]
 ENTRYPOINT ["rustmesh"]
 CMD ["serve"]

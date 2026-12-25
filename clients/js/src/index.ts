@@ -1,5 +1,5 @@
 import { RustMeshError } from "./error.js";
-import { type JoinRequest, type NewRoom, Room, type RoomInfo } from "./room.js";
+import { type JoinRequest, type MatchRequest, type NewRoom, Room, type RoomInfo } from "./room.js";
 
 export * from "./error.js";
 export * from "./room.js";
@@ -71,8 +71,11 @@ export interface KeyValueStore {
 }
 
 export interface Options {
-  /** Address of the server, e.g. `https://api.example.com`. */
-  url: string;
+  /**
+   * Address of the server, e.g. `https://api.example.com`. With a standby server, a list with
+   * the main one first: the client moves to the one in charge.
+   */
+  url: string | string[];
   /** The project ID, `prj_…`. Never the private key. */
   project: string;
   /** Defaults to `localStorage` in browsers and to memory elsewhere. */
@@ -121,7 +124,10 @@ function objectPath(root: "storage" | "data", collection: string, key: string): 
 }
 
 export class RustMesh {
-  readonly #base: string;
+  readonly #bases: string[];
+  /** The one that answered last. */
+  #current = 0;
+  #pings: { at: number; values: Promise<Record<string, number>> } | undefined;
   readonly #store: KeyValueStore;
   readonly #sessionKey: string;
   readonly #deviceKey: string;
@@ -134,7 +140,9 @@ export class RustMesh {
     if (!/^prj_[a-z0-9]{20}$/.test(options.project)) {
       throw new TypeError("project must be a RustMesh project ID (prj_…)");
     }
-    this.#base = `${options.url.replace(/\/+$/, "")}/v1/${options.project}`;
+    const urls = [options.url].flat();
+    if (!urls.length) throw new TypeError("url must not be empty");
+    this.#bases = urls.map((url) => `${url.replace(/\/+$/, "")}/v1/${options.project}`);
     this.#store = options.store ?? defaultStore();
     this.#sessionKey = `rustmesh.${options.project}.session`;
     this.#deviceKey = `rustmesh.${options.project}.device`;
@@ -142,7 +150,29 @@ export class RustMesh {
 
   // Requests ---------------------------------------------------------------------
 
-  async #send<T>(method: string, path: string, body?: unknown, token?: string): Promise<T> {
+  get #base(): string {
+    return this.#bases[this.#current]!;
+  }
+
+  async #send<T>(method: string, path: string, body?: unknown, token?: string, signal?: AbortSignal): Promise<T> {
+    for (let tries = 1; ; tries++) {
+      const used = this.#current;
+      try {
+        return await this.#sendOnce<T>(method, path, body, token, signal);
+      } catch (e) {
+        const code = e instanceof RustMeshError ? e.code : "";
+        // `not_main` comes before anything is done, so asking another server is safe. When
+        // nobody answers, the request may have arrived: only reading is safe to repeat, and
+        // the next call already goes to the other server.
+        const elsewhere = code === "not_main" || code === "offline";
+        if (!elsewhere || this.#bases.length < 2) throw e;
+        if (this.#current === used) this.#current = (used + 1) % this.#bases.length;
+        if (tries >= this.#bases.length || (code === "offline" && method !== "GET")) throw e;
+      }
+    }
+  }
+
+  async #sendOnce<T>(method: string, path: string, body?: unknown, token?: string, signal?: AbortSignal): Promise<T> {
     const headers: Record<string, string> = {};
     if (body !== undefined) headers["content-type"] = "application/json";
     if (token) headers["authorization"] = `Bearer ${token}`;
@@ -150,8 +180,10 @@ export class RustMesh {
     try {
       const init: RequestInit = { method, headers };
       if (body !== undefined) init.body = JSON.stringify(body);
+      if (signal) init.signal = signal;
       res = await fetch(this.#base + path, init);
-    } catch {
+    } catch (e) {
+      if (signal?.aborted) throw e;
       throw new RustMeshError(0, "offline", "the server did not answer");
     }
     if (!res.ok) {
@@ -206,17 +238,17 @@ export class RustMesh {
     return this.#refreshing;
   }
 
-  async #call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  async #call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     let s = await this.#load();
     if (!s) throw new RustMeshError(401, "not_signed_in", "sign in first");
     if (s.expires - Date.now() < 30_000) s = await this.#refresh(s.access);
     try {
-      return await this.#send<T>(method, path, body, s.access);
+      return await this.#send<T>(method, path, body, s.access, signal);
     } catch (e) {
       // The device's clock may be wrong, so the server has the last word on expiry.
       if (!(e instanceof RustMeshError && e.code === "invalid_token")) throw e;
       s = await this.#refresh(s.access);
-      return this.#send<T>(method, path, body, s.access);
+      return this.#send<T>(method, path, body, s.access, signal);
     }
   }
 
@@ -331,7 +363,10 @@ export class RustMesh {
 
   async #enterRoom(path: string, body: unknown): Promise<Room> {
     type Entry = { room: RoomInfo; ticket: string; server: string | null };
-    const { room, ticket, server } = await this.#call<Entry>("POST", path, body);
+    return this.#open(await this.#call<Entry>("POST", path, body));
+  }
+
+  #open({ room, ticket, server }: { room: RoomInfo; ticket: string; server: string | null }): Promise<Room> {
     const base = server ? this.#base.replace(/^https?:\/\/[^/]+/, server) : this.#base;
     return Room.open(`${base.replace(/^http/, "ws")}/rooms/socket`, ticket, room);
   }
@@ -341,10 +376,68 @@ export class RustMesh {
     return this.#call<T>("POST", `/rpc/${enc(name)}`, body);
   }
 
+  /**
+   * Milliseconds to each server of the cluster. `rooms` uses it to play on a near one, and it
+   * is measured again every five minutes.
+   */
+  measure(): Promise<Record<string, number>> {
+    if (!this.#pings || Date.now() - this.#pings.at > 300_000) {
+      this.#pings = { at: Date.now(), values: this.#measure() };
+    }
+    return this.#pings.values;
+  }
+
+  async #measure(): Promise<Record<string, number>> {
+    try {
+      type Server = { id: string; url: string | null };
+      const { servers } = await this.#send<{ servers: Server[] }>("GET", "/servers");
+      // With one there is nothing to choose.
+      if (servers.length < 2) return {};
+      const own = this.#base.replace(/\/v1\/.*$/, "");
+      const all = servers.map(async ({ id, url }) => {
+        let best = Infinity;
+        // The first one also opens the connection, so it takes longer.
+        for (let i = 0; i < 4; i++) {
+          const start = performance.now();
+          await fetch(`${url ?? own}/ping`, { cache: "no-store", signal: AbortSignal.timeout(1500) });
+          best = Math.min(best, performance.now() - start);
+        }
+        return [id, Math.round(best)] as const;
+      });
+      const done = await Promise.allSettled(all);
+      return Object.fromEntries(done.flatMap((r) => (r.status === "fulfilled" ? [r.value] : [])));
+    } catch {
+      // Playing far away is better than not playing.
+      return {};
+    }
+  }
+
   /** Places where players play together. */
   readonly rooms = {
     /** Creates a room and enters it as its host. */
-    create: (options: NewRoom = {}) => this.#enterRoom("/rooms", options),
+    create: async (options: NewRoom = {}) =>
+      this.#enterRoom("/rooms", { ...options, pings: await this.measure() }),
+    /**
+     * Waits for other players who want the same and enters a room with them. Stop waiting with
+     * an `AbortSignal`.
+     */
+    match: async (wanted: MatchRequest, options: { signal?: AbortSignal } = {}): Promise<Room> => {
+      const { signal } = options;
+      type Entry = { room: RoomInfo; ticket: string; server: string | null };
+      const { near, patience_seconds, ...rest } = wanted;
+      const body = { ...rest, near: near ?? {}, patience_seconds: patience_seconds ?? 5, pings: await this.measure() };
+      const { id } = await this.#call<{ id: string }>("POST", "/matchmaking", body, signal);
+      try {
+        for (;;) {
+          signal?.throwIfAborted();
+          const { matched } = await this.#call<{ matched: Entry | null }>("GET", `/matchmaking/${id}`, undefined, signal);
+          if (matched) return await this.#open(matched);
+        }
+      } catch (e) {
+        if (signal?.aborted) await this.#call("DELETE", "/matchmaking").catch(() => {});
+        throw e;
+      }
+    },
     /** Enters by the room's id, or with `{ code }`. */
     join: (room: string | JoinRequest) => this.#enterRoom("/rooms/join", typeof room === "string" ? { room } : room),
     /** Public rooms that can be entered, newest first. */

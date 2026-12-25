@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.0
+
+- Clusters: link servers with a key, and rooms go to the nearest that is not busy. Maintenance
+  mode, live figures of every server, and scripts that run on any of them.
+- Matchmaking, with rooms on the best server for everyone in the match.
+- Standby server with a live copy of all the data. It takes over when you say so, or by itself
+  with three servers.
+- Clients measure the distance to servers, find matches, and move to the server in charge.
+- Port 7402/udp is now open, for links between servers.
+- Fixed: the log no longer repeats an error line for each refused request.
+
 ## 0.4.0
 
 - Server scripts in Rust: functions for games to call, hooks, and rooms run by the server.

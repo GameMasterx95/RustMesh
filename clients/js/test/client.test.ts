@@ -2,6 +2,7 @@
 // scripts/test.sh takes care of both.
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { type Socket, connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -50,6 +51,8 @@ beforeAll(async () => {
       RUSTMESH_API_ADDR: `127.0.0.1:${api}`,
       RUSTMESH_CONSOLE_ADDR: `127.0.0.1:${web}`,
       RUSTMESH_DATA_DIR: mkdtempSync(join(tmpdir(), "rustmesh-js-")),
+      RUSTMESH_CLUSTER_ADDR: `127.0.0.1:${await freePort()}`,
+      RUSTMESH_REPLICA_ADDR: `127.0.0.1:${await freePort()}`,
       RUSTMESH_ADMIN_PASSWORD: PASSWORD,
     },
     stdio: "inherit",
@@ -330,4 +333,35 @@ test("calls the project's script and plays by its rules", async () => {
   const ended = once(room, "close");
   room.send(13);
   expect(await ended).toBe("script_error");
+});
+
+test("finds an opponent, or stops looking", async () => {
+  const [ana, leo, noor] = [await guest(), await guest(), await guest()];
+  const wanted = (mode: string) => ({ min_players: 2, max_players: 2, same: { mode } });
+  const giveUp = new AbortController();
+  const alone = noor.rooms.match(wanted("race"), { signal: giveUp.signal });
+  const [a, l] = await Promise.all([ana.rooms.match(wanted("duel")), leo.rooms.match(wanted("duel"))]);
+  expect([a.info.id, a.info.private]).toEqual([l.info.id, true]);
+  giveUp.abort();
+  await expect(alone).rejects.toThrow();
+  a.leave();
+  l.leave();
+});
+
+test("moves to the server in charge", async () => {
+  // First one that is off, then one that is not the main, then the good one.
+  const notMain = createHttpServer((_, res) => {
+    res.writeHead(503, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { code: "not_main", message: "ask another" } }));
+  });
+  await new Promise<void>((r) => notMain.listen(0, "127.0.0.1", r));
+  const other = `http://127.0.0.1:${(notMain.address() as { port: number }).port}`;
+  const mesh = new RustMesh({ url: ["http://127.0.0.1:9", other, url], project, store: new Store() });
+  // A write is not repeated when nobody answered, because it might have arrived.
+  await expect(mesh.auth.guest()).rejects.toEqual(fails("offline"));
+  expect((await mesh.auth.guest()).created).toBe(true);
+  expect((await mesh.players.me()).methods).toHaveLength(1);
+  const reader = new RustMesh({ url: ["http://127.0.0.1:9", other, url], project, store: new Store() });
+  expect((await reader.auth.methods()).registration_open).toBe(true);
+  notMain.close();
 });

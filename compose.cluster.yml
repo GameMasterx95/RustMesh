@@ -1,0 +1,74 @@
+# Three servers on one machine, to try a cluster. Not for real games.
+#
+#   docker compose -f compose.cluster.yml up -d --build --wait
+#
+# Consoles: http://localhost:7411 (main), 7421 (eu) and 7431 (us). User admin, password
+# try-the-cluster. Link eu and us from the main with the addresses eu:7402 and us:7402, and
+# http://localhost:7420 and http://localhost:7430 for games. See docs/cluster.md.
+name: rustmesh-cluster
+
+x-rustmesh: &rustmesh
+  image: rustmesh:local
+  build: .
+  restart: unless-stopped
+
+x-settings: &settings
+  RUSTMESH_ADMIN_PASSWORD: try-the-cluster
+  RUSTMESH_REPLICA_ADDR: 0.0.0.0:7403
+
+x-postgres: &postgres
+  image: postgres:18-alpine
+  command: postgres -c wal_level=logical -c max_slot_wal_keep_size=4GB
+  environment: { POSTGRES_USER: rustmesh, POSTGRES_PASSWORD: rustmesh }
+  healthcheck: { test: pg_isready -U rustmesh -h 127.0.0.1, interval: 2s, retries: 30 }
+
+x-valkey: &valkey
+  image: valkey/valkey:9-alpine
+  command: valkey-server --save ""
+  healthcheck: { test: valkey-cli ping, interval: 2s, retries: 30 }
+
+services:
+  main:
+    <<: *rustmesh
+    environment:
+      <<: *settings
+      DATABASE_URL: postgres://rustmesh:rustmesh@main-postgres/rustmesh
+      VALKEY_URL: redis://main-valkey:6379
+      RUSTMESH_PUBLIC_URL: http://localhost:7410
+      RUSTMESH_REPLICA_HOST: main
+    depends_on:
+      main-postgres: { condition: service_healthy }
+      main-valkey: { condition: service_healthy }
+    ports: ["127.0.0.1:7410:7400", "127.0.0.1:7411:7401"]
+  main-postgres: *postgres
+  main-valkey: *valkey
+
+  eu:
+    <<: *rustmesh
+    environment:
+      <<: *settings
+      DATABASE_URL: postgres://rustmesh:rustmesh@eu-postgres/rustmesh
+      VALKEY_URL: redis://eu-valkey:6379
+      RUSTMESH_PUBLIC_URL: http://localhost:7420
+      RUSTMESH_REPLICA_HOST: eu
+    depends_on:
+      eu-postgres: { condition: service_healthy }
+      eu-valkey: { condition: service_healthy }
+    ports: ["127.0.0.1:7420:7400", "127.0.0.1:7421:7401"]
+  eu-postgres: *postgres
+  eu-valkey: *valkey
+
+  us:
+    <<: *rustmesh
+    environment:
+      <<: *settings
+      DATABASE_URL: postgres://rustmesh:rustmesh@us-postgres/rustmesh
+      VALKEY_URL: redis://us-valkey:6379
+      RUSTMESH_PUBLIC_URL: http://localhost:7430
+      RUSTMESH_REPLICA_HOST: us
+    depends_on:
+      us-postgres: { condition: service_healthy }
+      us-valkey: { condition: service_healthy }
+    ports: ["127.0.0.1:7430:7400", "127.0.0.1:7431:7401"]
+  us-postgres: *postgres
+  us-valkey: *valkey

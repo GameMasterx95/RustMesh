@@ -16,10 +16,16 @@ services:
       RUSTMESH_ADMIN_PASSWORD: ${RUSTMESH_ADMIN_PASSWORD:-}
       RUSTMESH_PUBLIC_URL: ${RUSTMESH_PUBLIC_URL:-}
       RUSTMESH_TRUST_PROXY: ${RUSTMESH_TRUST_PROXY:-false}
+      # On a standby server, PostgreSQL reaches the main's database through here. The port is
+      # not published: only the containers of this file see it.
+      RUSTMESH_REPLICA_ADDR: 0.0.0.0:7403
+      RUSTMESH_REPLICA_HOST: rustmesh
     ports:
       - "${RUSTMESH_API_BIND:-0.0.0.0}:${RUSTMESH_API_PORT:-7400}:7400"
       # Local only by default: the initial password is public knowledge.
       - "${RUSTMESH_CONSOLE_BIND:-127.0.0.1}:${RUSTMESH_CONSOLE_PORT:-7401}:7401"
+      # Links between servers of a cluster. Without the link key, nobody gets in.
+      - "${RUSTMESH_CLUSTER_BIND:-0.0.0.0}:${RUSTMESH_CLUSTER_PORT:-7402}:7402/udp"
     volumes: [data:/data]
     # Applies to this container only. A name the kernel does not know stops it from starting,
     # so install.sh tries bbr before choosing it.
@@ -34,6 +40,8 @@ services:
   postgres:
     image: postgres:18-alpine
     restart: unless-stopped
+    # For a standby server. The limit keeps one that is off for days from filling the disk.
+    command: postgres -c wal_level=logical -c max_slot_wal_keep_size=4GB
     environment:
       POSTGRES_USER: rustmesh
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rustmesh}

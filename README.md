@@ -6,8 +6,9 @@ each in its own isolated project.
 
 ![Dashboard with players online, rooms, processor, memory and network in real time](docs/images/dashboard.jpg)
 
-> **Status: early development.** Accounts, saved data, rooms, server scripts and the
-> JavaScript and Rust clients work today. Clustering is next; see the [roadmap](#roadmap).
+> **Status: early development.** Accounts, saved data, rooms, server scripts, clusters and the
+> JavaScript and Rust clients work today. Friends and chat are next; see the
+> [roadmap](#roadmap).
 
 ## What works now
 
@@ -20,6 +21,9 @@ each in its own isolated project.
   password, a host, shared state, and a way back for those who lose the connection.
 - **Server scripts in Rust**, sandboxed with WebAssembly: functions for your game to call,
   hooks, and rooms whose rules nobody can cheat. Deploy and roll back without a restart.
+- **Clusters, free.** Link servers around the world with one key. Players go to the nearest
+  one that is not busy, and a standby server takes over if the main one fails.
+- **Matchmaking** by mode, rating or anything you like.
 - **Clients** for JavaScript/TypeScript and Rust that keep the player signed in and in the room.
 - **Web console** in English and Spanish: a live dashboard with processor, memory, network and
   players online; rooms as they happen; and your projects, players and data.
@@ -31,8 +35,8 @@ each in its own isolated project.
 | ![Player list showing email, Google and guest accounts](docs/images/players.jpg) | ![Shop, level and season objects as JSON](docs/images/data.jpg) |
 | **Rooms, live** | **All your games** |
 | ![Four rooms with their players and hosts](docs/images/rooms.jpg) | ![The console listing three game projects](docs/images/projects.jpg) |
-| **Your code on the server** | |
-| ![A script's functions, live log and versions](docs/images/scripts.jpg) | |
+| **Your code on the server** | **Many servers as one** |
+| ![A script's functions, live log and versions](docs/images/scripts.jpg) | ![Three linked servers and the standby's copy](docs/images/cluster.jpg) |
 | **Ways to sign in** | **What a game needs to connect** |
 | ![Email on, Google off, guest on](docs/images/login.jpg) | ![Project ID, server address and test commands](docs/images/overview.jpg) |
 
@@ -52,6 +56,7 @@ prints the console address and password. You do not need Rust or Node.
 | Port | For | Open it to the internet? |
 |---|---|---|
 | 7400 | Games | Yes, behind HTTPS |
+| 7402/udp | Other servers of your [cluster](docs/cluster.md) | Only if you have one |
 | 7401 | Console | Better not; see [private access](docs/operations.md#reaching-the-console-privately) |
 
 <details>
@@ -161,6 +166,7 @@ Run them in the `RustMesh` folder.
 - [Saved data](docs/storage.md)
 - [Rooms](docs/rooms.md)
 - [Server scripts](docs/scripts.md)
+- [Clusters, matchmaking and standby server](docs/cluster.md)
 - [OpenAPI document](crates/rustmesh-server/openapi.yaml), also served at `/openapi.yaml`
 - [Configuration, HTTPS and backups](docs/operations.md)
 - [Security model](docs/security.md)
@@ -172,7 +178,7 @@ Run them in the `RustMesh` folder.
 2. **Login methods, saved data, JavaScript/TypeScript and Rust clients** (done)
 3. **Real-time rooms and the live dashboard** (done)
 4. **Server scripts in Rust, sandboxed with WebAssembly** (done)
-5. Clusters: many servers, matchmaking and balancing by ping and load
+5. **Clusters: many servers, matchmaking, balancing and a standby** (done)
 6. Friends, chat, groups and leaderboards
 7. Script editor in the console
 8. Bevy plugin, metrics, load tests and 1.0

@@ -23,7 +23,7 @@ impl World {
     }
     fn create(&self, new: NewRoom) -> (RoomInfo, Visitor, Connection) {
         let host = visitor();
-        let room = self.rooms.create(&self.project, &host, new).unwrap();
+        let room = self.rooms.create(&self.project, None, &host, new).unwrap();
         let c = self.rooms.enter(&self.project, room.id, host.player).unwrap();
         (room, host, c)
     }
@@ -223,7 +223,7 @@ fn rooms_are_found_by_code_password_and_content_in_their_project_only() {
 #[test]
 fn empty_rooms_disappear() {
     let w = World::new();
-    let abandoned = w.rooms.create(&w.project, &visitor(), NewRoom::default()).unwrap();
+    let abandoned = w.rooms.create(&w.project, None, &visitor(), NewRoom::default()).unwrap();
     let (room, _, a) = w.create(NewRoom::default());
     a.leave();
     assert_eq!(code(w.join(room.id)), "not_found");

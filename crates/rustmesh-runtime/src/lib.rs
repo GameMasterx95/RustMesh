@@ -5,13 +5,16 @@
 //!   instance while it lasts.
 //! - Memory is capped and time is limited. Running code gives way every few milliseconds, on
 //!   threads of its own, so an endless loop bothers neither the server nor other projects.
+mod backend;
 mod host;
 mod logs;
 mod rooms;
 
+pub use backend::{Answer, Backend};
 use host::{Script, ScriptPre, State};
 use logs::Logs;
 pub use logs::{Entry, Level};
+pub use rooms::ScriptedRoom;
 use rustmesh_core::{Error, ProjectId, Result, players::Player, scripts, scripts::Manifest};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -59,7 +62,7 @@ pub struct Loaded {
 pub struct Scripts {
     engine: Engine,
     linker: Linker<State>,
-    db: PgPool,
+    backend: Arc<dyn Backend>,
     logs: Logs,
     loaded: RwLock<HashMap<ProjectId, Arc<Loaded>>>,
     /// One compilation at a time: it uses every core.
@@ -84,7 +87,8 @@ fn refused(f: host::Failure) -> Error {
 }
 
 impl Scripts {
-    pub fn new(db: PgPool) -> Result<Arc<Self>> {
+    /// `ship` keeps a copy of the log for [`Self::take_logs`].
+    pub fn new(backend: Arc<dyn Backend>, ship: bool) -> Result<Arc<Self>> {
         let mut config = Config::new();
         config.epoch_interruption(true);
         let engine = Engine::new(&config).map_err(Error::internal)?;
@@ -105,8 +109,8 @@ impl Scripts {
         Ok(Arc::new(Self {
             engine,
             linker,
-            db,
-            logs: Logs::default(),
+            backend,
+            logs: Logs::new(ship),
             loaded: RwLock::default(),
             compiling: tokio::sync::Mutex::new(()),
             rooms: AtomicUsize::new(0),
@@ -115,6 +119,16 @@ impl Scripts {
 
     pub fn logs(&self, project: &ProjectId, after: u64) -> Vec<Entry> {
         self.logs.after(project, after)
+    }
+
+    /// Lines written since the last call, to send to the main server.
+    pub fn take_logs(&self) -> Vec<(ProjectId, Entry)> {
+        self.logs.take()
+    }
+
+    /// Adds a line written on another server.
+    pub fn add_log(&self, project: &ProjectId, entry: Entry) {
+        self.logs.insert(project, entry);
     }
 
     pub(crate) fn log(&self, project: &ProjectId, level: Level, source: &str, message: &str) {
@@ -146,7 +160,7 @@ impl Scripts {
         if let Some(found) = self.cached(project, version) {
             return Ok(Some(found));
         }
-        let (wasm, manifest) = scripts::load(&self.db, project, version).await?;
+        let (wasm, manifest) = self.backend.script(project, version).await?;
         let code = self.compile(wasm).await.map_err(|e| Error::Internal(e.to_string()))?;
         let loaded = Arc::new(self.wrap(project, version, manifest, code));
         self.loaded
@@ -177,6 +191,7 @@ impl Scripts {
     /// Checks a script by loading it and asking what it offers, then puts it to use.
     pub async fn deploy(
         self: &Arc<Self>,
+        db: &PgPool,
         project: &ProjectId,
         wasm: Vec<u8>,
         note: Option<&str>,
@@ -201,7 +216,7 @@ impl Scripts {
         let manifest: Manifest =
             serde_json::from_str(&text).map_err(|e| bad(format!("wrong description: {e}")))?;
         check(&manifest).map_err(bad)?;
-        let version = scripts::add(&self.db, project, &wasm, &manifest, note, by).await?;
+        let version = scripts::add(db, project, &wasm, &manifest, note, by).await?;
         self.log(
             project,
             Level::Info,
@@ -215,10 +230,11 @@ impl Scripts {
 
     pub async fn activate(
         self: &Arc<Self>,
+        db: &PgPool,
         project: &ProjectId,
         version: Option<i32>,
     ) -> Result<()> {
-        scripts::activate(&self.db, project, version).await?;
+        scripts::activate(db, project, version).await?;
         let text = match version {
             Some(v) => format!("version {v} is running"),
             None => "the script is off".into(),

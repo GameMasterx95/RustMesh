@@ -1,12 +1,12 @@
 use crate::{Error, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
 
 /// Public identifier of a project. Every query on project data takes one, so data
 /// from two projects cannot be mixed by forgetting a filter.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, sqlx::Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
 #[sqlx(transparent)]
 #[serde(transparent)]
 pub struct ProjectId(String);
@@ -46,6 +46,10 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
 /// A 256-bit random secret such as `sk_…`. Only [`hash_secret`] of it is ever stored.
 pub fn new_secret(prefix: &str) -> String {
     format!("{prefix}_{}", URL_SAFE_NO_PAD.encode(random_bytes::<32>()))
+}
+
+pub fn digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
 }
 
 /// Secrets are uniformly random, so a plain digest is enough; passwords use Argon2.

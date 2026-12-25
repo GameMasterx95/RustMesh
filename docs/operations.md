@@ -10,6 +10,7 @@ Settings go in `.env`, next to `compose.yml`. After a change, run `docker compos
 | `POSTGRES_PASSWORD` | `rustmesh` | Set it before the first start |
 | `RUSTMESH_PUBLIC_URL` | | Address shown to you in the console for your games |
 | `RUSTMESH_API_BIND`, `RUSTMESH_API_PORT` | `0.0.0.0`, `7400` | Where games connect |
+| `RUSTMESH_CLUSTER_BIND`, `RUSTMESH_CLUSTER_PORT` | `0.0.0.0`, `7402` | Where other servers of a [cluster](cluster.md) connect, over UDP |
 | `RUSTMESH_CONSOLE_BIND`, `RUSTMESH_CONSOLE_PORT` | `127.0.0.1`, `7401` | Where you connect |
 | `RUSTMESH_TCP_CONGESTION` | `cubic` | `bbr` where the kernel has it; see [BBR](#bbr) |
 | `RUSTMESH_TRUST_PROXY` | `false` | Read client addresses from `X-Forwarded-For` |
@@ -97,8 +98,12 @@ docker compose exec -T postgres pg_restore -U rustmesh -d rustmesh --clean --if-
 docker compose start rustmesh
 ```
 
-Keep a copy of `.env` too. The `data` volume holds the key that signs sessions. If it is
-lost, access tokens stop working and games get new ones with their refresh token.
+After a standby server has taken over, its data is in a database called `rustmesh_copy_…`
+instead of `rustmesh`; `docker compose exec postgres psql -U rustmesh -l` shows its name.
+
+Keep a copy of `.env` too. The `data` volume holds the key that signs sessions and the server's
+identity in a cluster. If it is lost, access tokens stop working and games get new ones with
+their refresh token, and other servers have to be linked again.
 
 ## Updating
 
@@ -122,4 +127,4 @@ They are kept in memory, so they start again with the server.
 ## Health
 
 `GET http://localhost:7400/health` returns `200` when the server and both databases work,
-and `503` otherwise.
+and `503` otherwise. In a cluster, `serving` is true on the server in charge.

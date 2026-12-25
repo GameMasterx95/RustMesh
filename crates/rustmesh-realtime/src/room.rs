@@ -273,6 +273,12 @@ impl Room {
             .then(|| RoomDetails { info: self.describe(&s), members: s.members() })
     }
 
+    /// Unlike [`Self::details`], also while nobody has arrived.
+    pub(crate) fn whole(&self) -> Option<RoomDetails> {
+        let s = self.lock();
+        (!s.closed).then(|| RoomDetails { info: self.describe(&s), members: s.members() })
+    }
+
     pub(crate) fn listed(&self, unavailable_too: bool) -> bool {
         let s = self.lock();
         let free = s.members.len() + s.held.len() < s.max_players.into();

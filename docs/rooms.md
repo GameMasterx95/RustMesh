@@ -78,6 +78,8 @@ tab gets `replaced`. Reloading a web page starts over: join again, and the place
 
 Rooms live in memory. Restarting the server ends them.
 
+To have players find each other, see [matchmaking](cluster.md#matchmaking).
+
 ## In Rust
 
 ```rust

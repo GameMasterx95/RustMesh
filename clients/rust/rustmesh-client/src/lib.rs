@@ -21,13 +21,17 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
-    sync::Arc,
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-pub use room::{Event, NewRoom, Room, RoomInfo, RoomPlayer, Target, Update};
+pub use room::{Event, MatchRequest, Near, NewRoom, Room, RoomInfo, RoomPlayer, Target, Update};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -223,6 +227,13 @@ struct SessionReply {
 }
 
 #[derive(Deserialize)]
+struct RoomEntry {
+    ticket: String,
+    /// Another server of the cluster, or this one.
+    server: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct ErrorReply {
     error: ErrorBody,
 }
@@ -233,9 +244,16 @@ struct ErrorBody {
     message: String,
 }
 
+/// Pings by server, and when they were taken.
+type Measured = Option<(SystemTime, HashMap<String, u32>)>;
+
 struct Inner {
     http: reqwest::Client,
-    base: String,
+    /// One for each server that may be in charge.
+    bases: Vec<String>,
+    /// The one that answered last.
+    current: AtomicUsize,
+    pings: Mutex<Measured>,
     /// Held during a renewal: refresh tokens work once, so only one may run.
     session: Mutex<Option<Session>>,
 }
@@ -246,13 +264,31 @@ pub struct RustMesh(Arc<Inner>);
 impl RustMesh {
     /// `project` is the project ID, never the private key.
     pub fn new(url: &str, project: &str) -> Result<Self> {
+        Self::with_standby(&[url], project)
+    }
+
+    /// For a cluster with a standby server: all the addresses that may be in charge, the main
+    /// one first. The client moves to the right one.
+    pub fn with_standby(urls: &[&str], project: &str) -> Result<Self> {
         let id = project.strip_prefix("prj_").ok_or(Error::InvalidProject)?;
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) || urls.is_empty() {
             return Err(Error::InvalidProject);
         }
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
-        let base = format!("{}/v1/{project}", url.trim_end_matches('/'));
-        Ok(Self(Arc::new(Inner { http, base, session: Mutex::new(None) })))
+        // Longer than the 20 seconds that waiting for a match can take.
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
+        let bases =
+            urls.iter().map(|u| format!("{}/v1/{project}", u.trim_end_matches('/'))).collect();
+        Ok(Self(Arc::new(Inner {
+            http,
+            bases,
+            current: AtomicUsize::new(0),
+            pings: Mutex::new(None),
+            session: Mutex::new(None),
+        })))
+    }
+
+    fn base(&self) -> &str {
+        &self.0.bases[self.0.current.load(Ordering::Relaxed)]
     }
 
     // Requests -----------------------------------------------------------------------
@@ -265,7 +301,38 @@ impl RustMesh {
         body: Option<&Value>,
         token: Option<&str>,
     ) -> Result<Value> {
-        let mut req = self.0.http.request(method, format!("{}{path}", self.0.base)).query(query);
+        let count = self.0.bases.len();
+        let mut tries = 1;
+        loop {
+            let used = self.0.current.load(Ordering::Relaxed);
+            let result = self.send_once(method.clone(), path, query, body, token).await;
+            // `not_main` comes before anything is done, so asking another server is safe. When
+            // nobody answers, the request may have arrived: only reading is safe to repeat,
+            // and the next call already goes to the other server.
+            let offline = matches!(result, Err(Error::Offline(_)));
+            let not_main = matches!(&result, Err(e) if e.code() == Some("not_main"));
+            if count < 2 || !(offline || not_main) {
+                return result;
+            }
+            let next = (used + 1) % count;
+            let _ =
+                self.0.current.compare_exchange(used, next, Ordering::Relaxed, Ordering::Relaxed);
+            if tries >= count || (offline && method != Method::GET) {
+                return result;
+            }
+            tries += 1;
+        }
+    }
+
+    async fn send_once(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+        token: Option<&str>,
+    ) -> Result<Value> {
+        let mut req = self.0.http.request(method, format!("{}{path}", self.base())).query(query);
         if let Some(body) = body {
             req = req.json(body);
         }
@@ -546,7 +613,71 @@ impl RustMesh {
 
     /// Creates a room and enters it as its host.
     pub async fn create_room(&self, options: &NewRoom) -> Result<Room> {
-        self.enter_room("/rooms", serde_json::to_value(options)?).await
+        let mut body = serde_json::to_value(options)?;
+        body["pings"] = json!(self.measure().await);
+        self.enter_room("/rooms", body).await
+    }
+
+    /// Waits for other players who want the same and enters a room with them. Dropping the
+    /// future stops waiting.
+    pub async fn find_match(&self, wanted: &MatchRequest) -> Result<Room> {
+        let mut body = serde_json::to_value(wanted)?;
+        body["pings"] = json!(self.measure().await);
+        let ticket = self.call(Method::POST, "/matchmaking", &[], Some(body)).await?;
+        let path = format!("/matchmaking/{}", ticket["id"].as_str().unwrap_or_default());
+        loop {
+            let mut v = self.call(Method::GET, &path, &[], None).await?;
+            if !v["matched"].is_null() {
+                return self.open_room(serde_json::from_value(v["matched"].take())?).await;
+            }
+        }
+    }
+
+    /// Milliseconds to each server of the cluster, by id. Creating rooms and finding matches
+    /// use it to play on a near one, and it is measured again every five minutes.
+    pub async fn measure(&self) -> HashMap<String, u32> {
+        let mut pings = self.0.pings.lock().await;
+        let fresh = Duration::from_secs(300);
+        match &*pings {
+            Some((at, known)) if at.elapsed().is_ok_and(|t| t < fresh) => known.clone(),
+            _ => {
+                // Playing far away is better than not playing.
+                let now = self.measure_now().await.unwrap_or_default();
+                *pings = Some((SystemTime::now(), now.clone()));
+                now
+            }
+        }
+    }
+
+    async fn measure_now(&self) -> Result<HashMap<String, u32>> {
+        let v = self.send(Method::GET, "/servers", &[], None, None).await?;
+        let servers = v["servers"].as_array().cloned().unwrap_or_default();
+        let mut pings = HashMap::new();
+        // With one there is nothing to choose.
+        if servers.len() < 2 {
+            return Ok(pings);
+        }
+        let own = self.base().split("/v1/").next().unwrap_or_default().to_owned();
+        let mut all = tokio::task::JoinSet::new();
+        for s in servers {
+            let url = format!("{}/ping", s["url"].as_str().unwrap_or(&own));
+            let (http, id) = (self.0.http.clone(), s["id"].as_str().unwrap_or_default().to_owned());
+            all.spawn(async move {
+                let mut best = None;
+                // The first one also opens the connection, so it takes longer.
+                for _ in 0..4 {
+                    let start = std::time::Instant::now();
+                    http.get(&url).timeout(Duration::from_millis(1500)).send().await.ok()?;
+                    let ms = start.elapsed().as_millis() as u32;
+                    best = Some(best.map_or(ms, |b: u32| b.min(ms)));
+                }
+                Some((id, best?))
+            });
+        }
+        while let Some(done) = all.join_next().await {
+            pings.extend(done.ok().flatten());
+        }
+        Ok(pings)
     }
 
     pub async fn join_room(&self, id: Uuid, password: Option<&str>) -> Result<Room> {
@@ -566,19 +697,17 @@ impl RustMesh {
     }
 
     async fn enter_room(&self, path: &str, body: Value) -> Result<Room> {
-        #[derive(Deserialize)]
-        struct Entry {
-            ticket: String,
-            server: Option<String>,
-        }
-        let entry: Entry =
-            serde_json::from_value(self.call(Method::POST, path, &[], Some(body)).await?)?;
+        let entry = self.call(Method::POST, path, &[], Some(body)).await?;
+        self.open_room(serde_json::from_value(entry)?).await
+    }
+
+    async fn open_room(&self, entry: RoomEntry) -> Result<Room> {
         let base = match entry.server {
             Some(server) => {
-                let (_, rest) = self.0.base.split_once("/v1/").unwrap_or_default();
+                let (_, rest) = self.base().split_once("/v1/").unwrap_or_default();
                 format!("{}/v1/{rest}", server.trim_end_matches('/'))
             }
-            None => self.0.base.clone(),
+            None => self.base().to_owned(),
         };
         let url = format!("{}/rooms/socket", base.replacen("http", "ws", 1));
         Room::open(url, &entry.ticket).await

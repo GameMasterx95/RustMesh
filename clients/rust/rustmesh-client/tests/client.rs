@@ -20,6 +20,9 @@ async fn server() -> (String, String, AppState) {
         valkey_url: "redis://127.0.0.1:56379/2".into(),
         api_addr: "127.0.0.1:0".parse().unwrap(),
         console_addr: "127.0.0.1:0".parse().unwrap(),
+        cluster_addr: "127.0.0.1:0".parse().unwrap(),
+        replica_addr: "127.0.0.1:0".parse().unwrap(),
+        replica_host: "127.0.0.1".into(),
         data_dir: std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(&name),
         public_url: None,
         admin_user: None,
@@ -208,7 +211,7 @@ async fn scripts_answer_and_run_rooms() {
     let id = rustmesh_core::ProjectId::parse(&project).unwrap();
     let path = "../../../tests/script/target/wasm32-wasip2/release/test_script.wasm";
     let wasm = std::fs::read(path).expect("build tests/script first");
-    state.scripts.deploy(&id, wasm, None, "test").await.unwrap();
+    state.scripts.deploy(&state.db, &id, wasm, None, "test").await.unwrap();
     let mesh = RustMesh::new(&url, &project).unwrap();
     mesh.register("ana@example.com", PASS, Some("ana")).await.unwrap();
     assert_eq!(mesh.rpc::<u32>("buy", &json!({"price": 30})).await.unwrap(), 70);
@@ -221,4 +224,20 @@ async fn scripts_answer_and_run_rooms() {
     assert_eq!((room.info().kind.as_deref(), room.is_host()), (Some("arena"), false));
     let e = until(&mut room, |e| matches!(e, Event::Message { .. })).await;
     assert!(matches!(e, Event::Message { from: 0, op: 1, .. }));
+}
+
+#[tokio::test]
+async fn finds_matches_and_the_server_in_charge() {
+    let (url, project, _) = server().await;
+    let urls = ["http://127.0.0.1:9", &url];
+    let players: Vec<_> =
+        (0..2).map(|_| RustMesh::with_standby(&urls, &project).unwrap()).collect();
+    for p in &players {
+        // Reading finds the right server by itself; the first write would only point to it.
+        assert!(p.login_methods().await.unwrap().registration_open);
+        p.login_guest(&new_device_id()).await.unwrap();
+    }
+    let wanted = MatchRequest { same: json!({"mode": "duel"}), ..MatchRequest::new(2, 2) };
+    let (a, b) = tokio::join!(players[0].find_match(&wanted), players[1].find_match(&wanted));
+    assert_eq!(a.unwrap().info().id, b.unwrap().info().id);
 }

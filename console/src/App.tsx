@@ -5,6 +5,7 @@ import { ApiError, type Me, call } from "./api";
 import { languages, setLanguage } from "./i18n";
 import { AccountPage, FirstPassword, Login } from "./pages/account";
 import { ActivityPage } from "./pages/activity";
+import { ClusterPage } from "./pages/cluster";
 import { DashboardPage } from "./pages/dashboard";
 import { ProjectPage } from "./pages/project";
 import { ProjectsPage } from "./pages/projects";
@@ -96,7 +97,8 @@ function Shell({ me }: { me: Me }) {
         </div>
         <nav className="flex overflow-x-auto p-2 max-sm:text-sm lg:gap-1 lg:mt-6 lg:flex-1 lg:flex-col lg:p-0">
           <NavLink to="/dashboard" className={link}>{t("nav.dashboard")}</NavLink>
-          <NavLink to="/projects" className={link}>{t("nav.projects")}</NavLink>
+          {!me.node && <NavLink to="/projects" className={link}>{t("nav.projects")}</NavLink>}
+          <NavLink to="/cluster" className={link}>{t("nav.cluster")}</NavLink>
           <NavLink to="/activity" className={link}>{t("nav.activity")}</NavLink>
           <NavLink to="/account" className={link}>{t("nav.account")}</NavLink>
           <button type="button" onClick={signOut} className={`${link({ isActive: false })} max-lg:hidden lg:mt-auto`}>
@@ -111,6 +113,7 @@ function Shell({ me }: { me: Me }) {
       <main className="mx-auto w-full max-w-6xl min-w-0 px-4 py-7 sm:px-8 lg:py-10">
         <Routes>
           <Route path="/dashboard" element={<DashboardPage me={me} />} />
+          <Route path="/cluster" element={<ClusterPage />} />
           <Route path="/projects" element={<ProjectsPage />} />
           <Route path="/projects/:id/:tab?" element={<ProjectPage me={me} />} />
           <Route path="/activity" element={<ActivityPage />} />

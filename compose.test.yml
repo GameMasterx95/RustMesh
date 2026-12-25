@@ -3,8 +3,9 @@ name: rustmesh-test
 services:
   postgres:
     image: postgres:18-alpine
-    command: postgres -c fsync=off -c max_connections=500
+    command: postgres -c fsync=off -c max_connections=800 -c wal_level=logical -c max_replication_slots=60 -c max_wal_senders=60 -c max_worker_processes=100 -c max_logical_replication_workers=80
     environment: { POSTGRES_PASSWORD: test }
+    extra_hosts: ["host.docker.internal:host-gateway"]
     tmpfs: /var/lib/postgresql
     ports: ["127.0.0.1:55432:5432"]
     healthcheck: { test: pg_isready -U postgres -h 127.0.0.1, interval: 1s, retries: 60 }

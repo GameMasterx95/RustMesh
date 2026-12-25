@@ -1,19 +1,19 @@
-use axum::Router;
 use clap::Parser;
+use rustmesh_cluster::local::LocalFile;
 use rustmesh_core::admins;
 use rustmesh_server::{
-    AppState, api,
+    Exit,
+    cluster::Cluster,
     config::{Cli, Command, Config},
-    connect_db, console,
+    connect_db, run,
 };
-use std::{error::Error, net::SocketAddr, process::ExitCode, time::Duration};
+use std::{error::Error, path::Path, process::ExitCode, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     signal::unix::{SignalKind, signal},
     sync::watch,
 };
-use tower_http::{compression::CompressionLayer, trace::TraceLayer};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -23,7 +23,12 @@ async fn main() -> ExitCode {
     tracing_subscriber::fmt().with_env_filter(filter).init();
     let result = match Cli::parse().command {
         Command::Serve(config) => serve(*config).await,
-        Command::ResetAdmin { database_url } => reset_admin(&database_url).await,
+        Command::ResetAdmin { database_url, data_dir } => {
+            reset_admin(&database_url, &data_dir).await
+        }
+        Command::NodeKey { data_dir } => {
+            Cluster::read_key(&data_dir).map(|key| println!("{key}")).map_err(Into::into)
+        }
         Command::Healthcheck { api_addr } => healthcheck(api_addr.port()).await,
     };
     match result {
@@ -36,51 +41,27 @@ async fn main() -> ExitCode {
 }
 
 async fn serve(config: Config) -> Result<(), Box<dyn Error>> {
-    let state = AppState::start(&config).await?;
-    let api = TcpListener::bind(config.api_addr).await?;
-    let console = TcpListener::bind(config.console_addr).await?;
-    tracing::info!("game API on {}, console on {}", config.api_addr, config.console_addr);
-
-    let rooms = state.rooms.clone();
-    let (stop, stopped) = watch::channel(());
+    let (stop, stopped) = watch::channel(false);
     tokio::spawn(async move {
         let mut term = signal(SignalKind::terminate()).expect("signal handler");
         tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
-        tracing::info!("shutting down");
-        rooms.close_all();
-        drop(stop);
+        stop.send_replace(true);
     });
-    let console_router = console::router(state.clone()).layer(CompressionLayer::new());
-    let both = async {
-        tokio::try_join!(
-            run(api, api::router(state), stopped.clone()),
-            run(console, console_router, stopped.clone()),
-        )
-    };
-    let mut force = stopped.clone();
-    tokio::select! {
-        done = both => { done?; }
-        // Idle keep-alive connections must not hold the process open.
-        () = async { let _ = force.changed().await; tokio::time::sleep(Duration::from_secs(8)).await } => {}
+    loop {
+        let mut stopped = stopped.clone();
+        let stop = async move {
+            let _ = stopped.wait_for(|s| *s).await;
+        };
+        if let Exit::Stopped = run(&config, stop).await? {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
-async fn run(
-    listener: TcpListener,
-    app: Router,
-    mut stopped: watch::Receiver<()>,
-) -> std::io::Result<()> {
-    let app = app.layer(TraceLayer::new_for_http());
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(async move {
-            let _ = stopped.changed().await;
-        })
-        .await
-}
-
-async fn reset_admin(url: &str) -> Result<(), Box<dyn Error>> {
-    let (username, password) = admins::reset(&connect_db(url).await?).await?;
+async fn reset_admin(url: &str, data_dir: &Path) -> Result<(), Box<dyn Error>> {
+    let local = LocalFile::read(&data_dir.join("cluster.json")).ok();
+    let db = connect_db(url, local.and_then(|l| l.database).as_deref()).await?;
+    let (username, password) = admins::reset(&db).await?;
     println!("Username: {username}\nPassword: {password}\nYou will be asked to change it.");
     Ok(())
 }

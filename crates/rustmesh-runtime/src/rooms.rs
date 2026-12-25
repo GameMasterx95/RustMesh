@@ -3,10 +3,10 @@ use crate::{
     Loaded, Scripts, THREADS,
     host::{Script, State},
     logs::Level,
-    refused, user_json,
+    refused,
 };
-use rustmesh_core::{Error, ProjectId, Result, players::Player};
-use rustmesh_realtime::{NewRoom, RoomInfo, Rooms, ScriptEvent, ScriptRoom, Visitor};
+use rustmesh_core::{Error, ProjectId, Result};
+use rustmesh_realtime::{NewRoom, Place, RoomInfo, Rooms, ScriptEvent, ScriptRoom, Visitor};
 use serde_json::{Value, json};
 use std::{
     future::Future,
@@ -24,9 +24,9 @@ const EVENT_TIME: Duration = Duration::from_secs(2);
 const MAX_ROOMS: usize = 1000;
 
 /// Counts a running room for as long as it lives.
-struct Place(Arc<Scripts>);
+struct Counted(Arc<Scripts>);
 
-impl Drop for Place {
+impl Drop for Counted {
     fn drop(&mut self) {
         self.0.rooms.fetch_sub(1, Ordering::Relaxed);
     }
@@ -36,7 +36,17 @@ struct Running {
     script: Script,
     store: Store<State>,
     room: ScriptRoom,
-    _place: Place,
+    _counted: Counted,
+}
+
+/// A room to be run by a script.
+pub struct ScriptedRoom<'a> {
+    /// `None` lets this server choose its id and code.
+    pub place: Option<Place>,
+    /// The creator as scripts see them, from [`crate::user_json`].
+    pub user: &'a Value,
+    pub visitor: &'a Visitor,
+    pub new: NewRoom,
 }
 
 impl Scripts {
@@ -46,9 +56,9 @@ impl Scripts {
         script: &Arc<Loaded>,
         rooms: &Rooms,
         project: &ProjectId,
-        creator: (&Player, &Visitor),
-        new: NewRoom,
+        wanted: ScriptedRoom<'_>,
     ) -> Result<RoomInfo> {
+        let ScriptedRoom { place, user, visitor, new } = wanted;
         let kind = new.kind.clone().unwrap_or_default();
         let kind = script.manifest.rooms.iter().find(|r| r.kind == kind).cloned();
         let kind = kind.ok_or(Error::NotFound("kind of room"))?;
@@ -56,20 +66,20 @@ impl Scripts {
             self.rooms.fetch_sub(1, Ordering::Relaxed);
             return Err(Error::Conflict { code: "server_busy", message: "too many rooms now" });
         }
-        let place = Place(self.clone());
+        let counted = Counted(self.clone());
         let params = new.params.clone();
         let (events, queue) = mpsc::unbounded_channel();
-        let (info, room) = rooms.create_scripted(project, creator.1, new, events)?;
+        let (info, room) = rooms.create_scripted(project, place, visitor, new, events)?;
         let options = json!({
             "kind": kind.kind, "id": info.id, "code": info.code, "name": info.name,
             "max_players": info.max_players, "private": info.private, "metadata": info.metadata,
-            "params": params, "creator": user_json(creator.0),
+            "params": params, "creator": user,
         });
         let (ready, started) = oneshot::channel();
         let (scripts, loaded) = (self.clone(), script.clone());
         THREADS.spawn(async move {
             let source = format!("{} {}", kind.kind, room.code());
-            match scripts.start(&loaded, room.clone(), place, &source, options).await {
+            match scripts.start(&loaded, room.clone(), counted, &source, options).await {
                 Ok(running) => {
                     let _ = ready.send(Ok(()));
                     let end = running.live(queue, kind.tick_rate).await;
@@ -92,7 +102,7 @@ impl Scripts {
         self: &Arc<Self>,
         loaded: &Loaded,
         room: ScriptRoom,
-        place: Place,
+        counted: Counted,
         source: &str,
         options: Value,
     ) -> Result<Running> {
@@ -106,7 +116,7 @@ impl Scripts {
         let result = timeout(EVENT_TIME, begin).await;
         let (script, answer) = self.explain(&loaded.project, source, Some(result))?;
         answer.map_err(refused)?;
-        Ok(Running { script, store, room, _place: place })
+        Ok(Running { script, store, room, _counted: counted })
     }
 }
 

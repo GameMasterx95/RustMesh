@@ -1,5 +1,5 @@
 export type Admin = { id: string; username: string; must_change_password: boolean };
-export type Me = { admin: Admin; version: string; public_url: string | null };
+export type Me = { admin: Admin; version: string; public_url: string | null; node: boolean };
 export type Project = {
   id: string;
   name: string;
@@ -50,6 +50,8 @@ export type Room = {
   max_players: number;
   metadata: Record<string, unknown>;
   created_at: string;
+  /** Name of the server that runs it. */
+  server: string;
   members: { slot: number; id: string; name: string | null; host: boolean; connected: boolean }[];
 };
 export type ScriptVersion = {
@@ -67,6 +69,51 @@ export type LogEntry = {
   level: "debug" | "info" | "warn" | "error";
   source: string;
   message: string;
+};
+export type ClusterServer = {
+  id: string;
+  name: string;
+  region: string;
+  address: string;
+  public_url: string;
+  capacity: number;
+  draining: boolean;
+  up: boolean;
+  problem: string | null;
+  players: number;
+  rooms: number;
+  ping_ms: number | null;
+  cpu?: number;
+  memory?: number;
+  memory_total?: number;
+  version?: string;
+  copy?: { ready: boolean; error: string | null } | null;
+};
+export type ClusterMain = {
+  role: "main";
+  serving: boolean;
+  replaced: boolean;
+  key: string;
+  settings: {
+    name: string;
+    region: string;
+    hosts: boolean;
+    capacity: number;
+    ping_weight: number;
+    standby: string | null;
+    automatic: boolean;
+  };
+  servers: ClusterServer[];
+  behind_bytes: number | null;
+  players: number;
+  rooms: number;
+};
+export type ClusterNode = {
+  role: "node";
+  main: string;
+  silent_seconds: number;
+  standby: { ready: boolean; error: string | null } | null;
+  automatic: boolean;
 };
 export type Sample = {
   t: number;

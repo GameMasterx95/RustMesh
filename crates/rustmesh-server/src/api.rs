@@ -7,11 +7,12 @@ use crate::{
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, FromRequestParts, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
+use rustmesh_cluster::messages::Sessions;
 use rustmesh_core::{
     Error, ProjectId, audit,
     limiter::Limit,
@@ -73,6 +74,9 @@ pub fn router(state: AppState) -> Router {
         .route("/data", get(list_data))
         .route("/rooms", get(rooms::list).post(rooms::create))
         .route("/rooms/join", post(rooms::join))
+        .route("/servers", get(rooms::servers))
+        .route("/matchmaking", post(rooms::find_match).delete(rooms::cancel_match))
+        .route("/matchmaking/{ticket}", get(rooms::wait_match))
         .route("/rooms/socket", get(rooms::socket))
         .route("/rpc/{name}", post(scripts::call))
         .route("/data/{collection}/{key}", get(get_data))
@@ -80,10 +84,21 @@ pub fn router(state: AppState) -> Router {
         .route_layer(middleware::from_fn_with_state(state.clone(), project_scope));
     Router::new()
         .route("/health", get(health))
+        .route("/ping", get(ping))
         .route("/openapi.yaml", get(async || include_str!("../openapi.yaml")))
         .nest("/v1/{project}", project)
         .fallback(async || ApiError(Error::NotFound("route")))
         .with_state(state)
+}
+
+/// For games to measure how far this server is. Any website may.
+async fn ping() -> Response {
+    let headers = [
+        (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        (header::CACHE_CONTROL, "no-store"),
+        (HeaderName::from_static("timing-allow-origin"), "*"),
+    ];
+    (StatusCode::NO_CONTENT, headers).into_response()
 }
 
 async fn health(State(s): State<AppState>) -> Response {
@@ -92,7 +107,8 @@ async fn health(State(s): State<AppState>) -> Response {
     let ok = db.is_ok() && cache.is_ok();
     let status = if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
     let body = json!({ "ok": ok, "database": db.is_ok(), "cache": cache.is_ok(),
-                       "version": env!("CARGO_PKG_VERSION") });
+                       "version": env!("CARGO_PKG_VERSION"),
+                       "serving": s.cluster.is_serving() });
     (status, Json(body)).into_response()
 }
 
@@ -105,8 +121,19 @@ async fn project_scope(
 ) -> Response {
     let origin = req.headers().get(header::ORIGIN).cloned();
     let raw = params.iter().find(|(k, _)| k == "project").map_or("", |(_, v)| v.as_str());
+    if s.cluster.is_node() && req.uri().path().ends_with("/rooms/socket") {
+        // The main checked everything before signing the ticket that comes next.
+        return match ProjectId::parse(raw) {
+            Ok(id) => {
+                req.extensions_mut().insert(id);
+                next.run(req).await
+            }
+            Err(e) => ApiError(e).into_response(),
+        };
+    }
     let found = async {
         let id = ProjectId::parse(raw)?;
+        s.cluster.check_serving()?;
         let access = projects::access(&s.db, &id).await?;
         Ok::<_, Error>((id, access))
     }
@@ -349,7 +376,7 @@ async fn unlink(
 ) -> ApiResult<Json<Player>> {
     let player = auth.player.id;
     let updated = players::unlink(&s.db, &project, player, auth.session, &method).await?;
-    s.rooms.sign_out(&project, player, |sid| sid != auth.session);
+    s.cluster.sign_out(&project, player, Sessions::Except(auth.session));
     Ok(Json(updated))
 }
 
@@ -381,7 +408,8 @@ async fn logout(
 ) -> ApiResult<StatusCode> {
     let session = (!b.everywhere).then_some(auth.session);
     players::logout(&s.db, &project, auth.player.id, session).await?;
-    s.rooms.sign_out(&project, auth.player.id, |sid| session.is_none_or(|only| only == sid));
+    let ended = session.map_or(Sessions::All, Sessions::Only);
+    s.cluster.sign_out(&project, auth.player.id, ended);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -407,7 +435,7 @@ async fn change_password(
         &b.new_password,
     )
     .await?;
-    s.rooms.sign_out(&project, auth.player.id, |sid| sid != auth.session);
+    s.cluster.sign_out(&project, auth.player.id, Sessions::Except(auth.session));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -678,7 +706,9 @@ async fn server_patch(
     Body(b): Body<PatchPlayer>,
 ) -> ApiResult<Json<Player>> {
     let p = players::set_disabled(&s.db, &project, player, b.disabled).await?;
-    s.rooms.sign_out(&project, player, |_| b.disabled);
+    if b.disabled {
+        s.cluster.sign_out(&project, player, Sessions::All);
+    }
     let action = if b.disabled { "player.disable" } else { "player.enable" };
     audit::record(&s.db, KEY_ACTOR, action, Some(&project), Some(&player.to_string()), &ip).await?;
     Ok(Json(p))
@@ -697,7 +727,7 @@ async fn server_password(
     Body(b): Body<NewPassword>,
 ) -> ApiResult<StatusCode> {
     players::set_password(&s.db, &project, player, &b.password, None).await?;
-    s.rooms.sign_out(&project, player, |_| true);
+    s.cluster.sign_out(&project, player, Sessions::All);
     let target = player.to_string();
     audit::record(&s.db, KEY_ACTOR, "player.password", Some(&project), Some(&target), &ip).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -710,7 +740,7 @@ async fn server_delete(
     ClientIp(ip): ClientIp,
 ) -> ApiResult<Json<Value>> {
     players::delete(&s.db, &project, player).await?;
-    s.rooms.sign_out(&project, player, |_| true);
+    s.cluster.sign_out(&project, player, Sessions::All);
     let target = player.to_string();
     audit::record(&s.db, KEY_ACTOR, "player.delete", Some(&project), Some(&target), &ip).await?;
     Ok(Json(json!({ "deleted": player })))

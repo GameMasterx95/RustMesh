@@ -12,10 +12,10 @@ git clone https://github.com/GameMasterx95/RustMesh.git
 cd RustMesh/clients/js && pnpm install && pnpm pack
 ```
 
-That creates `rustmesh-client-0.4.0.tgz`. In your game's folder:
+That creates `rustmesh-client-0.5.0.tgz`. In your game's folder:
 
 ```bash
-npm install /path/to/rustmesh-client-0.4.0.tgz
+npm install /path/to/rustmesh-client-0.5.0.tgz
 ```
 
 ```ts
@@ -40,7 +40,7 @@ try {
 | `mesh.players` | `me`, `update`, `get` |
 | `mesh.storage` | `get`, `set`, `delete`, `list`, `batch` |
 | `mesh.data` | `get`, `list` |
-| `mesh.rooms` | `create`, `join`, `list`; see [Rooms](rooms.md) |
+| `mesh.rooms` | `create`, `join`, `list`, `match`; see [Rooms](rooms.md) and [matchmaking](cluster.md#matchmaking) |
 | `mesh.rpc` | Calls a function of your [server script](scripts.md) |
 
 The session is kept in `localStorage`. Elsewhere it lives in memory, unless you pass a

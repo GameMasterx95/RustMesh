@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 rustmesh-core.workspace = true
+rustmesh-cluster.workspace = true
 rustmesh-realtime.workspace = true
 rustmesh-runtime.workspace = true
 axum.workspace = true

@@ -25,22 +25,13 @@ impl<E: Into<Error>> From<E> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, code) = match &self.0 {
-            Error::Invalid { code, .. } => (StatusCode::BAD_REQUEST, *code),
-            Error::Unauthorized { code, .. } => (StatusCode::UNAUTHORIZED, *code),
-            Error::Forbidden { code, .. } => (StatusCode::FORBIDDEN, *code),
-            Error::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
-            Error::Conflict { code, .. } => (StatusCode::CONFLICT, *code),
-            Error::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
-            Error::Refused { code, .. } => (StatusCode::BAD_REQUEST, code.as_str()),
-            Error::ScriptFailed => (StatusCode::INTERNAL_SERVER_ERROR, "script_error"),
-            Error::Database(_) | Error::Cache(_) | Error::Internal(_) => {
-                tracing::error!(error = %self.0, "request failed");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal")
-            }
-        };
+        let (status, code) = self.0.status_and_code();
+        if code == "internal" {
+            tracing::error!(error = %self.0, "request failed");
+        }
+        let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         // Details of internal failures stay in the log.
-        let message = if status.is_server_error() && code != "script_error" {
+        let message = if code == "internal" {
             "something went wrong on the server".to_owned()
         } else {
             self.0.to_string()

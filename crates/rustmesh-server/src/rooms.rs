@@ -2,6 +2,7 @@
 use crate::{
     AppState,
     api::Auth,
+    cluster::Waiting,
     http::{ApiResult, Body, Params, Search},
 };
 use axum::{
@@ -13,10 +14,12 @@ use axum::{
     http::StatusCode,
     response::Response,
 };
-use rustmesh_core::{Error, ProjectId, Result, audit, limiter::Limit, players, projects::Access};
+use rustmesh_cluster::{balance::Pings, matchmaker::Wanted, messages::CreateRoom};
+use rustmesh_core::{Error, ProjectId, Result, audit, limiter::Limit, projects::Access};
 use rustmesh_realtime::{
-    Close, Connection, MAX_MESSAGE, NewRoom, Out, RoomInfo, Rooms, Update, Visitor, Which,
+    Close, Connection, MAX_MESSAGE, NewRoom, Out, Rooms, Update, Visitor, Which,
 };
+use rustmesh_runtime::user_json;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -55,15 +58,13 @@ fn visitor(auth: Auth) -> Visitor {
     }
 }
 
-fn entry(
-    s: &AppState,
-    project: &ProjectId,
-    room: RoomInfo,
-    player: Uuid,
-) -> ApiResult<Json<Value>> {
-    let ticket = s.signer.issue_ticket(project, room.id, player)?;
-    // `server` will name another machine once rooms can live in a cluster.
-    Ok(Json(json!({ "room": room, "ticket": ticket, "server": null })))
+/// How to ask for a room: what it is like, and how far the servers are.
+#[derive(Deserialize)]
+pub struct Create {
+    #[serde(flatten)]
+    new: NewRoom,
+    #[serde(default)]
+    pings: Pings,
 }
 
 pub async fn create(
@@ -71,20 +72,23 @@ pub async fn create(
     Extension(project): Extension<ProjectId>,
     Extension(access): Extension<Access>,
     auth: Auth,
-    Body(new): Body<NewRoom>,
+    Body(b): Body<Create>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let player = auth.player.clone();
+    let user = user_json(&auth.player);
     let visitor = visitor(auth);
-    s.limiter.hit(&format!("room-create:{project}:{}", visitor.player), CREATE).await?;
-    let room = if new.kind.is_some() {
-        let script = s.scripts.get(&project, access.script_version).await?;
-        let script = script.ok_or(Error::NotFound("kind of room"))?;
-        let creator = (&player, &visitor);
-        s.scripts.create_room(&script, &s.rooms, &project, creator, new).await?
-    } else {
-        s.rooms.create(&project, &visitor, new)?
+    let player = visitor.player;
+    s.limiter.hit(&format!("room-create:{project}:{player}"), CREATE).await?;
+    let ask = CreateRoom {
+        project: project.clone(),
+        id: Uuid::nil(),
+        code: String::new(),
+        user,
+        visitor,
+        new: b.new,
+        script: access.script_version,
     };
-    Ok((StatusCode::CREATED, entry(&s, &project, room, visitor.player)?))
+    let (room, url) = s.cluster.create_room(ask, &[b.pings], 1).await?;
+    Ok((StatusCode::CREATED, Json(s.cluster.entry(&project, &room, url.as_deref(), player)?)))
 }
 
 #[derive(Deserialize)]
@@ -101,24 +105,84 @@ pub async fn join(
     Body(b): Body<Join>,
 ) -> ApiResult<Json<Value>> {
     let visitor = visitor(auth);
-    s.limiter.hit(&format!("room-join:{project}:{}", visitor.player), JOIN).await?;
+    let player = visitor.player;
+    s.limiter.hit(&format!("room-join:{project}:{player}"), JOIN).await?;
     let which = match (b.room, b.code.as_deref()) {
         (Some(id), None) => Which::Id(id),
         (None, Some(code)) => Which::Code(code),
         _ => return Err(Error::invalid("invalid_request", "send either room or code").into()),
     };
-    let id = match which {
-        Which::Id(id) => id,
-        Which::Code(code) => s.rooms.id_of(&project, code)?,
+    let (room, url) = s.cluster.join_room(&project, which, visitor, b.password).await?;
+    Ok(Json(s.cluster.entry(&project, &room, url.as_deref(), player)?))
+}
+
+/// Servers that may hold a room, for the game to measure.
+pub async fn servers(State(s): State<AppState>) -> Json<Value> {
+    Json(s.cluster.hosting())
+}
+
+// Matchmaking ----------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct FindMatch {
+    #[serde(flatten)]
+    wanted: Wanted,
+    #[serde(default)]
+    pings: Pings,
+}
+
+pub async fn find_match(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    Extension(access): Extension<Access>,
+    auth: Auth,
+    Body(b): Body<FindMatch>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let user = user_json(&auth.player);
+    let visitor = visitor(auth);
+    let player = visitor.player;
+    s.limiter.hit(&format!("room-join:{project}:{player}"), JOIN).await?;
+    let who = Waiting { visitor, user, script: access.script_version };
+    let now = Instant::now();
+    let ticket = s.cluster.matchmaker.add(&project, player, who, b.wanted, b.pings, now)?;
+    Ok((StatusCode::CREATED, Json(json!({ "id": ticket }))))
+}
+
+/// Answers when there is a match, or after 20 seconds to be asked again.
+pub async fn wait_match(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    auth: Auth,
+    Params((_, ticket)): Params<(String, Uuid)>,
+) -> ApiResult<Json<Value>> {
+    let player = auth.player.id;
+    let mut outcome = s.cluster.matchmaker.watch(&project, player, ticket, Instant::now())?;
+    let ready = outcome.wait_for(Option::is_some);
+    let found = match tokio::time::timeout(Duration::from_secs(20), ready).await {
+        Ok(Ok(found)) => found.clone(),
+        // Replaced by another request of the same player.
+        Ok(Err(_)) => return Err(Error::NotFound("matchmaking ticket").into()),
+        Err(_) => None,
     };
-    // First what the server checks by itself, so that a wrong password never reaches the script.
-    s.rooms.check(&project, id, &visitor, b.password.as_deref())?;
-    if let Some(script) = s.rooms.script_of(&project, Which::Id(id))? {
-        script.admit(&visitor).await?;
+    match found {
+        None => Ok(Json(json!({ "matched": null }))),
+        Some(result) => {
+            s.cluster.matchmaker.cancel(&project, player);
+            match result {
+                Ok(entry) => Ok(Json(json!({ "matched": entry }))),
+                Err((code, message)) => Err(Error::Refused { code, message }.into()),
+            }
+        }
     }
-    let which = Which::Id(id);
-    let room = s.rooms.reserve(&project, which, &visitor, b.password.as_deref())?;
-    entry(&s, &project, room, visitor.player)
+}
+
+pub async fn cancel_match(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    auth: Auth,
+) -> StatusCode {
+    s.cluster.matchmaker.cancel(&project, auth.player.id);
+    StatusCode::NO_CONTENT
 }
 
 #[derive(Deserialize)]
@@ -142,7 +206,7 @@ pub async fn list(
         .map(|w| serde_json::from_str(&w))
         .transpose()
         .map_err(|_| Error::invalid("invalid_request", "where must be valid JSON"))?;
-    let rooms = s.rooms.list(&project, wanted.as_ref(), q.all, q.limit.unwrap_or(50));
+    let rooms = s.cluster.list_rooms(&project, wanted.as_ref(), q.all, q.limit.unwrap_or(50));
     Ok(Json(json!({ "rooms": rooms })))
 }
 
@@ -150,7 +214,7 @@ pub async fn server_list(
     State(s): State<AppState>,
     Extension(project): Extension<ProjectId>,
 ) -> Json<Value> {
-    Json(json!({ "rooms": s.rooms.details(&project) }))
+    Json(json!({ "rooms": s.cluster.room_details(&project) }))
 }
 
 pub async fn server_close(
@@ -159,7 +223,7 @@ pub async fn server_close(
     Params((_, room)): Params<(String, Uuid)>,
     crate::http::ClientIp(ip): crate::http::ClientIp,
 ) -> ApiResult<StatusCode> {
-    s.rooms.close(&project, room)?;
+    s.cluster.close_room(&project, room).await?;
     let target = room.to_string();
     audit::record(&s.db, "private key", "room.close", Some(&project), Some(&target), &ip).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -176,8 +240,11 @@ pub async fn socket(
     ws.max_message_size(MAX_MESSAGE + 4).max_frame_size(MAX_MESSAGE + 4).on_upgrade(
         async move |mut ws| {
             let (code, reason) = match hello(&s, &project, &mut ws).await {
-                Ok(connection) => play(&s, &project, &mut ws, connection).await,
-                Err(e) => (FINAL, code_of(&e)),
+                Ok(connection) => {
+                    let (code, why) = play(&s, &project, &mut ws, connection).await;
+                    (code, why.to_owned())
+                }
+                Err(e) => (FINAL, e.status_and_code().1.to_owned()),
             };
             let frame = CloseFrame { code, reason: reason.into() };
             let _ = send(&mut ws, Message::Close(Some(frame))).await;
@@ -188,18 +255,6 @@ pub async fn socket(
             .await;
         },
     )
-}
-
-fn code_of(e: &Error) -> &'static str {
-    match e {
-        Error::Invalid { code, .. }
-        | Error::Unauthorized { code, .. }
-        | Error::Forbidden { code, .. }
-        | Error::Conflict { code, .. } => code,
-        Error::NotFound(_) => "not_found",
-        Error::RateLimited { .. } => "rate_limited",
-        _ => "internal",
-    }
 }
 
 /// A send that does not finish means a dead connection, and must not hold the task.
@@ -221,7 +276,7 @@ async fn hello(s: &AppState, project: &ProjectId, ws: &mut WebSocket) -> Result<
     let Ok(Some(Ok(Message::Text(text)))) = first else { return Err(EXPECTED) };
     match serde_json::from_str(&text).map_err(|_| EXPECTED)? {
         Hello::Join { ticket } => {
-            let t = s.signer.verify_ticket(project, &ticket)?;
+            let t = s.cluster.verify_ticket(project, &ticket)?;
             s.rooms.enter(project, t.room, t.sub)
         }
         Hello::Resume { room, token } => s.rooms.resume(project, room, &token),
@@ -329,7 +384,7 @@ async fn play(
                     Message::Ping(_) | Message::Pong(_) => Ok(()),
                 };
                 if let Err(e) = result {
-                    let error = json!({ "type": "error", "code": code_of(&e), "message": e.to_string() });
+                    let error = json!({ "type": "error", "code": e.status_and_code().1, "message": e.to_string() });
                     if !send(ws, Message::Text(error.to_string().into())).await {
                         return (TRY_AGAIN, "lost");
                     }
@@ -345,7 +400,7 @@ async fn play(
                 // Sign-outs act at once; this catches sessions that ended in other ways.
                 if beats.is_multiple_of(6)
                     && let Some(id) = connection.session()
-                    && let Ok(false) = players::session_open(&s.db, project, id).await
+                    && !s.cluster.session_open(project, id).await
                 {
                     connection.leave();
                     return (FINAL, Close::SignedOut.reason());

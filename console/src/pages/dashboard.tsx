@@ -20,9 +20,9 @@ export function DashboardPage({ me }: { me: Me }) {
   const { t } = useTranslation();
   const [tables, setTables] = useState(false);
   const live = useQuery({ queryKey: ["dashboard"], queryFn: () => call<Dashboard>("GET", "/dashboard"), refetchInterval: 2000 });
-  const totals = useQuery({ queryKey: ["totals"], queryFn: () => call<Totals>("GET", "/totals"), refetchInterval: 30_000 });
-  const projects = useQuery({ queryKey: ["projects"], queryFn: () => call<Project[]>("GET", "/projects"), refetchInterval: 30_000 });
-  const online = useQuery({ queryKey: ["online"], queryFn: () => call<Online>("GET", "/online"), refetchInterval: 2000 });
+  const totals = useQuery({ queryKey: ["totals"], queryFn: () => call<Totals>("GET", "/totals"), refetchInterval: 30_000, enabled: !me.node });
+  const projects = useQuery({ queryKey: ["projects"], queryFn: () => call<Project[]>("GET", "/projects"), refetchInterval: 30_000, enabled: !me.node });
+  const online = useQuery({ queryKey: ["online"], queryFn: () => call<Online>("GET", "/online"), refetchInterval: 2000, enabled: !me.node });
   return (
     <Loadable query={live}>
       {({ machine, samples, database, cache }) => {
@@ -154,7 +154,7 @@ export function DashboardPage({ me }: { me: Me }) {
                   <Row name={t("dashboard.version")} value={me.version} />
                 </dl>
               </section>
-              <section className="rounded-lg border border-line bg-panel p-5">
+              {!me.node && <section className="rounded-lg border border-line bg-panel p-5">
                 <h2 className="font-semibold">{t("dashboard.byProject")}</h2>
                 {projects.data?.length === 0 ? (
                   <p className="mt-3 text-soft">
@@ -190,7 +190,7 @@ export function DashboardPage({ me }: { me: Me }) {
                     </tbody>
                   </table>
                 )}
-              </section>
+              </section>}
             </div>
           </>
         );
@@ -226,7 +226,7 @@ function Row({ name, value, hint, children }: { name: string; value: string; hin
   );
 }
 
-function Meter({ share }: { share: number }) {
+export function Meter({ share }: { share: number }) {
   const high = share > 0.9;
   return (
     <span aria-hidden className={`mt-2 block h-2 overflow-hidden rounded-full ${high ? "bg-rust-wash" : "bg-accent-wash"}`}>

@@ -35,6 +35,22 @@ export interface NewRoom {
   params?: unknown;
 }
 
+/** The players to look for. */
+export interface MatchRequest {
+  min_players: number;
+  max_players: number;
+  /** With `min_players` reached, how many seconds to hope for more. 5 unless you say otherwise. */
+  patience_seconds?: number;
+  /** Players only meet others with exactly the same: mode, map, version… */
+  same?: unknown;
+  /** Numbers that have to be close, such as a rating. The range can grow with the wait. */
+  near?: Record<string, { value: number; within: number; widen_per_second?: number }>;
+  /** A kind of room of the project's script. */
+  kind?: string;
+  /** For the script. Only players with the same meet. */
+  params?: unknown;
+}
+
 export interface JoinRequest {
   room?: string;
   code?: string;

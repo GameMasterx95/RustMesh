@@ -179,7 +179,7 @@ pub async fn deploy_to(
     ip: &str,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let wasm = wasm.map_err(|_| Error::invalid("invalid_script", "scripts can be up to 16 MB"))?;
-    let version = s.scripts.deploy(project, wasm.to_vec(), q.note.as_deref(), by).await?;
+    let version = s.scripts.deploy(&s.db, project, wasm.to_vec(), q.note.as_deref(), by).await?;
     let target = format!("version {}", version.version);
     audit::record(&s.db, by, "script.deploy", Some(project), Some(&target), ip).await?;
     Ok((StatusCode::CREATED, Json(json!(version))))
@@ -192,7 +192,7 @@ pub async fn activate_in(
     by: &str,
     ip: &str,
 ) -> ApiResult<StatusCode> {
-    s.scripts.activate(project, b.version).await?;
+    s.scripts.activate(&s.db, project, b.version).await?;
     let target = b.version.map_or("off".into(), |v| format!("version {v}"));
     audit::record(&s.db, by, "script.activate", Some(project), Some(&target), ip).await?;
     Ok(StatusCode::NO_CONTENT)

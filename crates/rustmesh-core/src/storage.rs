@@ -48,7 +48,7 @@ impl Access {
     }
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Object {
     pub collection: String,
     pub key: String,
@@ -63,7 +63,7 @@ pub struct Object {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum Op {
     Set {
@@ -93,7 +93,7 @@ impl Op {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Written {
     pub collection: String,
     pub key: String,
@@ -372,11 +372,40 @@ pub struct Filter<'a> {
     pub limit: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Page {
     pub objects: Vec<Object>,
     /// Pass as `before` to get the next page.
     pub next: Option<i64>,
+}
+
+/// A list as scripts ask for it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListFilter {
+    /// A player's id, `*` for every player, or nothing for the project.
+    pub owner: Option<String>,
+    pub collection: Option<String>,
+    pub contains: Option<Value>,
+    pub before: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+pub async fn list_for_server(db: &PgPool, project: &ProjectId, f: &ListFilter) -> Result<Page> {
+    let wrong = |_| Error::invalid("invalid_request", "owner must be a player id or *");
+    let scope = match f.owner.as_deref() {
+        None => Scope::Project,
+        Some("*") => Scope::Everyone,
+        Some(id) => Scope::Player(id.parse().map_err(wrong)?),
+    };
+    let filter = Filter {
+        collection: f.collection.as_deref(),
+        key: None,
+        contains: f.contains.as_ref(),
+        before: f.before,
+        limit: f.limit.unwrap_or(50),
+    };
+    list(db, project, Caller::Server, scope, filter).await
 }
 
 /// Most recently changed first.

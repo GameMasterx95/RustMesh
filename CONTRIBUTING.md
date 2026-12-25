@@ -28,6 +28,7 @@ reload.
 |---|---|
 | `crates/rustmesh-core` | Projects, players, sessions and limits. No HTTP |
 | `crates/rustmesh-realtime` | Rooms, in memory and without sockets |
+| `crates/rustmesh-cluster` | Links between servers, balancing and matchmaking |
 | `crates/rustmesh-runtime` | The sandbox that runs scripts |
 | `crates/rustmesh-sdk`, `-sdk-macros` | What scripts are written with. `wit/script.wit` is the border between both |
 | `crates/rustmesh-cli` | `rmesh` |

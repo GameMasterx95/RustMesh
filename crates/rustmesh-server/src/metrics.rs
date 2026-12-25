@@ -173,6 +173,14 @@ impl Metrics {
         self.samples.lock().expect("no panics while locked").iter().cloned().collect()
     }
 
+    /// The busier of processor and memory now, 0 to 1.
+    pub fn load(&self) -> f64 {
+        let samples = self.samples.lock().expect("no panics while locked");
+        let Some(s) = samples.back() else { return 0.0 };
+        let total = parse_kb(&read("/proc/meminfo"), "MemTotal").unwrap_or(1).max(1);
+        (s.cpu / 100.0).max(s.memory as f64 / total as f64)
+    }
+
     pub fn machine(&self) -> Machine {
         let (disk_total, disk_used) = rustix::fs::statvfs(&self.data_dir)
             .map(|v| (v.f_blocks * v.f_frsize, (v.f_blocks - v.f_bfree) * v.f_frsize))

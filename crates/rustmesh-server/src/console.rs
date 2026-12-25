@@ -2,6 +2,7 @@
 use crate::{
     AppState,
     api::{Batch, ListQuery, NewPassword, ObjectsQuery, PatchPlayer, find_objects},
+    cluster_console,
     http::{ApiError, ApiResult, Body, ClientIp, Params, Search},
     scripts::{self, Activate, DeployQuery, LogsQuery},
 };
@@ -15,6 +16,7 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use rust_embed::RustEmbed;
+use rustmesh_cluster::messages::Sessions;
 use rustmesh_core::{
     Error, ProjectId,
     admins::{self, Admin},
@@ -64,9 +66,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/projects/{project}/scripts/logs", get(script_logs))
         .route("/online", get(online))
-        .route("/dashboard", get(dashboard))
         .route("/totals", get(totals))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_main))
+        .route("/dashboard", get(dashboard))
         .route("/audit", get(list_audit))
+        .merge(cluster_console::router())
         .route_layer(middleware::from_fn(require_changed_password));
     let signed_in = Router::new()
         .route("/me", get(me))
@@ -154,8 +158,15 @@ async fn require_changed_password(
     Ok(next.run(req).await)
 }
 
+/// Projects live on the main server of the cluster.
+async fn require_main(State(s): State<AppState>, req: Request, next: Next) -> ApiResult<Response> {
+    s.cluster.check_serving()?;
+    Ok(next.run(req).await)
+}
+
 fn me_json(s: &AppState, admin: &Admin) -> Value {
-    json!({ "admin": admin, "version": env!("CARGO_PKG_VERSION"), "public_url": s.public_url })
+    json!({ "admin": admin, "version": env!("CARGO_PKG_VERSION"), "public_url": s.public_url,
+            "node": s.cluster.is_node() })
 }
 
 fn cookie(s: &AppState, headers: &HeaderMap, value: &str, max_age: i64) -> String {
@@ -205,7 +216,7 @@ async fn me(State(s): State<AppState>, Extension(admin): Extension<Admin>) -> Js
 }
 
 /// Asks for the password again before sensitive changes, with the same attempt limit.
-async fn confirm(s: &AppState, admin: &Admin, password: &str) -> ApiResult<()> {
+pub async fn confirm(s: &AppState, admin: &Admin, password: &str) -> ApiResult<()> {
     let limit = format!("console-confirm:{}", admin.id);
     s.limiter.hit(&limit, PASSWORD_TRIES).await?;
     admins::confirm_password(&s.db, admin.id, password).await?;
@@ -311,7 +322,7 @@ async fn delete_project(
         return Err(Error::invalid("name_mismatch", "the name does not match the project").into());
     }
     projects::delete(&s.db, &id).await?;
-    s.rooms.close_project(&id);
+    s.cluster.close_project(&id);
     let name = Some(project.name.as_str());
     audit::record(&s.db, &admin.username, "project.delete", Some(&id), name, &ip).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -417,7 +428,9 @@ async fn patch_player(
 ) -> ApiResult<Json<Player>> {
     let id = ProjectId::parse(&id)?;
     let p = players::set_disabled(&s.db, &id, player, b.disabled).await?;
-    s.rooms.sign_out(&id, player, |_| b.disabled);
+    if b.disabled {
+        s.cluster.sign_out(&id, player, Sessions::All);
+    }
     let action = if b.disabled { "player.disable" } else { "player.enable" };
     let target = player.to_string();
     audit::record(&s.db, &admin.username, action, Some(&id), Some(&target), &ip).await?;
@@ -433,7 +446,7 @@ async fn set_player_password(
 ) -> ApiResult<StatusCode> {
     let id = ProjectId::parse(&id)?;
     players::set_password(&s.db, &id, player, &b.password, None).await?;
-    s.rooms.sign_out(&id, player, |_| true);
+    s.cluster.sign_out(&id, player, Sessions::All);
     let target = player.to_string();
     audit::record(&s.db, &admin.username, "player.password", Some(&id), Some(&target), &ip).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -447,7 +460,7 @@ async fn delete_player(
 ) -> ApiResult<StatusCode> {
     let id = ProjectId::parse(&id)?;
     players::delete(&s.db, &id, player).await?;
-    s.rooms.sign_out(&id, player, |_| true);
+    s.cluster.sign_out(&id, player, Sessions::All);
     let target = player.to_string();
     audit::record(&s.db, &admin.username, "player.delete", Some(&id), Some(&target), &ip).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -530,8 +543,8 @@ async fn list_rooms(
     Params(id): Params<String>,
 ) -> ApiResult<Json<Value>> {
     let id = ProjectId::parse(&id)?;
-    let online = s.rooms.online().get(id.as_str()).copied().unwrap_or_default();
-    Ok(Json(json!({ "online": online.players, "rooms": s.rooms.details(&id) })))
+    let online = s.cluster.online().get(id.as_str()).copied().unwrap_or_default();
+    Ok(Json(json!({ "online": online.players, "rooms": s.cluster.room_details(&id) })))
 }
 
 async fn close_room(
@@ -541,7 +554,7 @@ async fn close_room(
     ClientIp(ip): ClientIp,
 ) -> ApiResult<StatusCode> {
     let id = ProjectId::parse(&id)?;
-    s.rooms.close(&id, room)?;
+    s.cluster.close_room(&id, room).await?;
     let target = room.to_string();
     audit::record(&s.db, &admin.username, "room.close", Some(&id), Some(&target), &ip).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -554,7 +567,7 @@ async fn kick_player(
     ClientIp(ip): ClientIp,
 ) -> ApiResult<StatusCode> {
     let id = ProjectId::parse(&id)?;
-    s.rooms.kick(&id, room, player)?;
+    s.cluster.kick(&id, room, player).await?;
     let target = player.to_string();
     audit::record(&s.db, &admin.username, "room.kick", Some(&id), Some(&target), &ip).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -598,7 +611,7 @@ async fn script_logs(
 
 /// Players connected and rooms in use, by project id.
 async fn online(State(s): State<AppState>) -> Json<Value> {
-    Json(json!(s.rooms.online()))
+    Json(json!(s.cluster.online()))
 }
 
 async fn dashboard(State(s): State<AppState>) -> Json<Value> {

@@ -5,6 +5,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -62,6 +63,45 @@ impl Default for NewRoom {
             password: None,
             metadata: json!({}),
             reconnect_seconds: 30,
+            kind: None,
+            params: Value::Null,
+        }
+    }
+}
+
+/// A number that has to be close to the others', such as a rating.
+#[derive(Debug, Clone, Serialize)]
+pub struct Near {
+    pub value: f64,
+    pub within: f64,
+    /// Accepts this much more for every second of waiting.
+    pub widen_per_second: f64,
+}
+
+/// The players to look for.
+#[derive(Debug, Clone, Serialize)]
+pub struct MatchRequest {
+    pub min_players: u16,
+    pub max_players: u16,
+    /// With `min_players` reached, how many seconds to hope for more.
+    pub patience_seconds: f64,
+    /// Players only meet others with exactly the same: mode, map, version…
+    pub same: Value,
+    pub near: BTreeMap<String, Near>,
+    /// A kind of room of the project's script.
+    pub kind: Option<String>,
+    /// For the script. Only players with the same meet.
+    pub params: Value,
+}
+
+impl MatchRequest {
+    pub fn new(min_players: u16, max_players: u16) -> Self {
+        Self {
+            min_players,
+            max_players,
+            patience_seconds: 5.0,
+            same: Value::Null,
+            near: BTreeMap::new(),
             kind: None,
             params: Value::Null,
         }

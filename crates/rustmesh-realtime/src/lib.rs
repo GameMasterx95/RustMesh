@@ -31,7 +31,7 @@ const MAX_STATE: usize = 64 * 1024;
 const SEAT_HOLD: Duration = Duration::from_secs(30);
 
 /// Who is entering.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Visitor {
     pub player: Uuid,
     /// The player's session: closing it also takes them out of the room.
@@ -42,7 +42,7 @@ pub struct Visitor {
     pub avatar_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NewRoom {
     pub name: Option<String>,
@@ -87,7 +87,7 @@ pub struct Update {
     pub state: Option<Map<String, Value>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomInfo {
     pub id: Uuid,
     pub code: String,
@@ -104,7 +104,7 @@ pub struct RoomInfo {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Member {
     /// Short number that identifies the player inside the room.
     pub slot: u16,
@@ -116,7 +116,7 @@ pub struct Member {
     pub connected: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomDetails {
     #[serde(flatten)]
     pub info: RoomInfo,
@@ -129,7 +129,23 @@ pub struct Online {
     pub rooms: usize,
 }
 
+/// Identity of a new room, chosen by the main server of a cluster so that codes are unique
+/// in all of it.
+#[derive(Debug, Clone)]
+pub struct Place {
+    pub id: Uuid,
+    pub code: String,
+}
+
+impl Place {
+    #[allow(clippy::new_without_default, reason = "each one is different")]
+    pub fn new() -> Self {
+        Self { id: Uuid::now_v7(), code: new_code() }
+    }
+}
+
 /// How a player names the room they want.
+#[derive(Debug, Clone, Copy)]
 pub enum Which<'a> {
     Id(Uuid),
     Code(&'a str),
@@ -168,7 +184,7 @@ fn check_metadata(map: &Map<String, Value>) -> Result<()> {
 }
 
 /// No vowels or look-alikes: easy to read aloud, and no accidental words.
-fn new_code() -> String {
+pub fn new_code() -> String {
     const ALPHABET: &[u8; 28] = b"BCDFGHJKLMNPQRSTVWXYZ2346789";
     // Rejection keeps every letter equally likely.
     let mut code = String::with_capacity(6);
@@ -183,7 +199,7 @@ fn new_code() -> String {
 }
 
 /// Same meaning as PostgreSQL's `@>`, which filters saved data.
-fn contains(value: &Value, wanted: &Value) -> bool {
+pub fn contains(value: &Value, wanted: &Value) -> bool {
     match (value, wanted) {
         (Value::Object(v), Value::Object(w)) => {
             w.iter().all(|(k, w)| v.get(k).is_some_and(|v| contains(v, w)))
@@ -216,19 +232,26 @@ impl Rooms {
     }
 
     /// Creates a room and holds a seat in it for its creator, who will be the host.
-    pub fn create(&self, project: &ProjectId, creator: &Visitor, new: NewRoom) -> Result<RoomInfo> {
-        Ok(self.add(project, creator, new, None)?.info())
+    pub fn create(
+        &self,
+        project: &ProjectId,
+        place: Option<Place>,
+        creator: &Visitor,
+        new: NewRoom,
+    ) -> Result<RoomInfo> {
+        Ok(self.add(project, place, creator, new, None)?.info())
     }
 
     /// Creates a room without a host: `events` go to the script that runs it.
     pub fn create_scripted(
         &self,
         project: &ProjectId,
+        place: Option<Place>,
         creator: &Visitor,
         new: NewRoom,
         events: mpsc::UnboundedSender<ScriptEvent>,
     ) -> Result<(RoomInfo, ScriptRoom)> {
-        let room = self.add(project, creator, new, Some(script::Link::new(events)))?;
+        let room = self.add(project, place, creator, new, Some(script::Link::new(events)))?;
         Ok((room.info(), ScriptRoom(room)))
     }
 
@@ -241,6 +264,7 @@ impl Rooms {
     fn add(
         &self,
         project: &ProjectId,
+        place: Option<Place>,
         creator: &Visitor,
         new: NewRoom,
         script: Option<script::Link>,
@@ -254,13 +278,23 @@ impl Rooms {
         check_metadata(&new.metadata)?;
         let password = new.password.filter(|p| !p.is_empty()).map(|p| ids::hash_secret(&p));
         let name = clean_name(new.name.as_deref())?;
-        let id = Uuid::now_v7();
         let mut index = self.index.write().expect("no panics while locked");
-        let code = loop {
-            let code = new_code();
-            if !index.codes.contains_key(&(project.clone(), code.clone())) {
-                break code;
+        let Place { id, code } = match place {
+            Some(place) => {
+                if index.codes.contains_key(&(project.clone(), place.code.clone())) {
+                    return Err(Error::Conflict {
+                        code: "code_taken",
+                        message: "the code is taken",
+                    });
+                }
+                place
             }
+            None => loop {
+                let place = Place::new();
+                if !index.codes.contains_key(&(project.clone(), place.code.clone())) {
+                    break place;
+                }
+            },
         };
         let mut state = State {
             name,
@@ -356,6 +390,21 @@ impl Rooms {
             self.of_project(project).iter().filter_map(|r| r.details()).collect();
         list.sort_by_key(|r| std::cmp::Reverse(r.info.id));
         list
+    }
+
+    pub fn has(&self, project: &ProjectId, room: Uuid) -> bool {
+        self.find(project, Which::Id(room)).is_ok()
+    }
+
+    /// Every room, empty ones too: its details, whether it is listed and whether it has room
+    /// for someone else.
+    pub fn everything(&self) -> Vec<(ProjectId, RoomDetails, bool, bool)> {
+        let rooms: Vec<_> =
+            self.index().rooms.iter().map(|((p, _), r)| (p.clone(), r.clone())).collect();
+        rooms
+            .into_iter()
+            .filter_map(|(p, r)| Some((p, r.whole()?, r.listed(true), r.listed(false))))
+            .collect()
     }
 
     /// Players connected and rooms in use, by project.

@@ -1,11 +1,7 @@
 //! What scripts can ask for. Everything is limited to their own project.
-use crate::{Level, Scripts, user_json};
-use rustmesh_core::{
-    Error, ProjectId, players,
-    storage::{self, Caller, Filter, Scope},
-};
+use crate::{Level, Scripts};
+use rustmesh_core::{Error, ProjectId};
 use rustmesh_realtime::ScriptRoom;
-use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
 use wasmtime::{StoreLimits, StoreLimitsBuilder, component::ResourceTable};
@@ -60,19 +56,12 @@ impl WasiView for State {
 }
 
 fn failure(e: Error) -> Failure {
-    let code = match &e {
-        Error::Invalid { code, .. }
-        | Error::Unauthorized { code, .. }
-        | Error::Forbidden { code, .. }
-        | Error::Conflict { code, .. } => (*code).to_owned(),
-        Error::Refused { code, .. } => code.clone(),
-        Error::NotFound(_) => "not_found".into(),
-        _ => {
-            tracing::error!(error = %e, "a script's request failed");
-            return Failure { code: "internal".into(), message: "the server had a problem".into() };
-        }
-    };
-    Failure { code, message: e.to_string() }
+    let (status, code) = e.status_and_code();
+    if status == 500 {
+        tracing::error!(error = %e, "a script's request failed");
+        return Failure { code: "internal".into(), message: "the server had a problem".into() };
+    }
+    Failure { code: code.to_owned(), message: e.to_string() }
 }
 
 fn wrong(e: impl std::fmt::Display) -> Failure {
@@ -83,32 +72,10 @@ fn text(v: &impl serde::Serialize) -> Result<String, Failure> {
     serde_json::to_string(v).map_err(wrong)
 }
 
-#[derive(Deserialize)]
-struct ListFilter {
-    owner: Option<String>,
-    collection: Option<String>,
-    contains: Option<Value>,
-    before: Option<i64>,
-    limit: Option<i64>,
-}
-
 impl State {
     async fn list(&mut self, filter: &str) -> Result<String, Failure> {
-        let f: ListFilter = serde_json::from_str(filter).map_err(wrong)?;
-        let scope = match f.owner.as_deref() {
-            None => Scope::Project,
-            Some("*") => Scope::Everyone,
-            Some(id) => Scope::Player(id.parse().map_err(wrong)?),
-        };
-        let filter = Filter {
-            collection: f.collection.as_deref(),
-            key: None,
-            contains: f.contains.as_ref(),
-            before: f.before,
-            limit: f.limit.unwrap_or(50),
-        };
-        let page = storage::list(&self.scripts.db, &self.project, Caller::Server, scope, filter);
-        text(&page.await.map_err(failure)?)
+        let filter = serde_json::from_str(filter).map_err(wrong)?;
+        text(&self.scripts.backend.list(&self.project, filter).await.map_err(failure)?)
     }
 
     async fn get(
@@ -118,24 +85,24 @@ impl State {
         k: &str,
     ) -> Result<Option<String>, Failure> {
         let owner = owner.map(|o| o.parse()).transpose().map_err(wrong)?;
-        match storage::get(&self.scripts.db, &self.project, Caller::Server, owner, c, k).await {
+        match self.scripts.backend.get(&self.project, owner, c, k).await {
             Ok(o) => Ok(Some(text(&o)?)),
-            Err(Error::NotFound(_)) => Ok(None),
+            Err(e) if e.status_and_code().1 == "not_found" => Ok(None),
             Err(e) => Err(failure(e)),
         }
     }
 
     async fn batch(&mut self, operations: &str) -> Result<String, Failure> {
         let ops = serde_json::from_str(operations).map_err(wrong)?;
-        let done = storage::apply(&self.scripts.db, &self.project, Caller::Server, ops).await;
+        let done = self.scripts.backend.apply(&self.project, ops).await;
         text(&done.map_err(failure)?)
     }
 
     async fn player(&mut self, id: &str) -> Result<Option<String>, Failure> {
         let id = id.parse().map_err(wrong)?;
-        match players::get(&self.scripts.db, &self.project, id).await {
-            Ok(p) => Ok(Some(user_json(&p).to_string())),
-            Err(Error::NotFound(_)) => Ok(None),
+        match self.scripts.backend.player(&self.project, id).await {
+            Ok(p) => Ok(Some(p.to_string())),
+            Err(e) if e.status_and_code().1 == "not_found" => Ok(None),
             Err(e) => Err(failure(e)),
         }
     }

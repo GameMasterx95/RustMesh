@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: RustMesh game API
-  version: 0.4.0
+  version: 0.5.0
   license: { name: Apache-2.0, identifier: Apache-2.0 }
   description: |
     What games and game backends call. Guides: https://github.com/GameMasterx95/RustMesh/tree/main/docs
@@ -17,6 +17,14 @@ paths:
       responses:
         "200": { description: Done }
         default: { $ref: '#/components/responses/Error' }
+  /ping:
+    get:
+      operationId: ping
+      tags: [Server]
+      summary: "Answers at once, to measure the distance to this server"
+      security: []
+      responses:
+        "204": { description: Done }
   /openapi.yaml:
     get:
       operationId: getOpenapi
@@ -298,6 +306,45 @@ paths:
       security: []
       responses:
         "101": { description: Done }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/servers:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    get:
+      operationId: listServers
+      tags: [Rooms]
+      summary: "Servers that may hold a room, for the game to measure with GET /ping"
+      security: []
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/ServerList' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/matchmaking:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    post:
+      operationId: findMatch
+      tags: [Rooms]
+      summary: "Wait for players who want the same. Replaces an earlier request"
+      security: [{ playerSession: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/FindMatch' } } } }
+      responses:
+        "201": { description: Done, content: { application/json: { schema: { type: object, required: [id], properties: { id: { type: string, format: uuid } } } } } }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      operationId: cancelMatch
+      tags: [Rooms]
+      summary: "Stop waiting"
+      security: [{ playerSession: [] }]
+      responses:
+        "204": { description: Done }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/matchmaking/{ticket}:
+    parameters: [{ $ref: '#/components/parameters/project' }, { name: ticket, in: path, required: true, schema: { type: string, format: uuid } }]
+    get:
+      operationId: waitMatch
+      tags: [Rooms]
+      summary: "Answers when there is a match, or with null after 20 seconds: ask again"
+      security: [{ playerSession: [] }]
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { type: object, required: [matched], properties: { matched: { oneOf: [{ $ref: '#/components/schemas/RoomEntry' }, { type: "null" }] } } } } } }
         default: { $ref: '#/components/responses/Error' }
   /v1/{project}/rpc/{name}:
     parameters: [{ $ref: '#/components/parameters/project' }, { $ref: '#/components/parameters/function' }]
@@ -728,6 +775,7 @@ components:
         reconnect_seconds: { type: integer, minimum: 0, maximum: 300, default: 30 }
         kind: { type: [string, "null"], description: "A kind of room of the project's script" }
         params: { description: Passed to the script as it is }
+        pings: { $ref: '#/components/schemas/Pings' }
     JoinRoom:
       type: object
       description: Either room or code
@@ -783,3 +831,42 @@ components:
               level: { type: string, enum: [debug, info, warn, error] }
               source: { type: string }
               message: { type: string }
+    Pings:
+      type: object
+      description: Milliseconds to each server, by its id
+      additionalProperties: { type: integer, minimum: 0 }
+    ServerList:
+      type: object
+      required: [servers]
+      properties:
+        servers:
+          type: array
+          items:
+            type: object
+            required: [id, name, region, url]
+            properties:
+              id: { type: string, format: uuid }
+              name: { type: string }
+              region: { type: string }
+              url: { type: [string, "null"], description: Null for the server that answers }
+    FindMatch:
+      type: object
+      required: [min_players, max_players]
+      properties:
+        min_players: { type: integer, minimum: 2 }
+        max_players: { type: integer, maximum: 100 }
+        patience_seconds: { type: number, default: 5, description: "With min_players reached, how long to hope for more" }
+        same: { description: "Players only meet others with exactly the same" }
+        near:
+          type: object
+          description: Numbers that have to be close, such as a rating
+          additionalProperties:
+            type: object
+            required: [value, within]
+            properties:
+              value: { type: number }
+              within: { type: number, minimum: 0 }
+              widen_per_second: { type: number, minimum: 0, default: 0 }
+        kind: { type: [string, "null"], description: "A kind of room of the project's script" }
+        params: { description: "For the script. Equal for all" }
+        pings: { $ref: '#/components/schemas/Pings' }

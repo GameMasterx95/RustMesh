@@ -24,6 +24,8 @@ pub struct Claims {
 pub struct Signer {
     encoding: EncodingKey,
     decoding: DecodingKey,
+    public: [u8; 32],
+    seed: [u8; 32],
 }
 
 impl Signer {
@@ -33,7 +35,18 @@ impl Signer {
         Ok(Self {
             encoding: EncodingKey::from_ed_der(der.as_bytes()),
             decoding: DecodingKey::from_ed_der(key.verifying_key().as_bytes()),
+            public: key.verifying_key().to_bytes(),
+            seed,
         })
+    }
+
+    pub fn public_key(&self) -> [u8; 32] {
+        self.public
+    }
+
+    /// The private half, for the standby server only.
+    pub fn seed(&self) -> [u8; 32] {
+        self.seed
     }
 
     /// Reads the key file, creating it (mode 0600) on the first start.
@@ -95,15 +108,10 @@ pub struct Ticket {
 }
 
 impl Signer {
-    /// The audience differs from an access token's, so neither passes for the other.
-    fn ticket_audience(project: &ProjectId) -> String {
-        format!("room:{project}")
-    }
-
     pub fn issue_ticket(&self, project: &ProjectId, room: Uuid, player: Uuid) -> Result<String> {
         let ticket = Ticket {
             iss: ISSUER.into(),
-            aud: Self::ticket_audience(project),
+            aud: ticket_audience(project),
             exp: chrono::Utc::now().timestamp() + TICKET_TTL_SECS,
             room,
             sub: player,
@@ -113,15 +121,29 @@ impl Signer {
     }
 
     pub fn verify_ticket(&self, project: &ProjectId, token: &str) -> Result<Ticket> {
-        let mut v = Validation::new(Algorithm::EdDSA);
-        v.set_audience(&[Self::ticket_audience(project)]);
-        v.set_issuer(&[ISSUER]);
-        v.set_required_spec_claims(&["exp", "aud", "iss", "sub"]);
-        v.leeway = 5;
-        jsonwebtoken::decode::<Ticket>(token, &self.decoding, &v)
-            .map(|d| d.claims)
-            .map_err(|_| Error::unauthorized("invalid_ticket", "the ticket is invalid or expired"))
+        check_ticket(&self.decoding, project, token)
     }
+}
+
+/// The audience differs from an access token's, so neither passes for the other.
+fn ticket_audience(project: &ProjectId) -> String {
+    format!("room:{project}")
+}
+
+fn check_ticket(key: &DecodingKey, project: &ProjectId, token: &str) -> Result<Ticket> {
+    let mut v = Validation::new(Algorithm::EdDSA);
+    v.set_audience(&[ticket_audience(project)]);
+    v.set_issuer(&[ISSUER]);
+    v.set_required_spec_claims(&["exp", "aud", "iss", "sub"]);
+    v.leeway = 5;
+    jsonwebtoken::decode::<Ticket>(token, key, &v)
+        .map(|d| d.claims)
+        .map_err(|_| Error::unauthorized("invalid_ticket", "the ticket is invalid or expired"))
+}
+
+/// Checks tickets issued by another server, with the public half of its key.
+pub fn verify_ticket_from(public: &[u8; 32], project: &ProjectId, token: &str) -> Result<Ticket> {
+    check_ticket(&DecodingKey::from_ed_der(public), project, token)
 }
 
 #[cfg(test)]
@@ -139,6 +161,8 @@ mod tests {
         let ticket = signer.issue_ticket(&a, Uuid::now_v7(), player).unwrap();
         assert_eq!(signer.verify_ticket(&a, &ticket).unwrap().sub, player);
         assert!(signer.verify_ticket(&b, &ticket).is_err());
+        assert!(verify_ticket_from(&signer.public_key(), &a, &ticket).is_ok());
+        assert!(verify_ticket_from(&[7; 32], &a, &ticket).is_err());
         assert!(signer.verify(&a, &ticket).is_err() && signer.verify_ticket(&a, &token).is_err());
         assert!(Signer::from_seed([8; 32]).unwrap().verify(&a, &token).is_err());
     }

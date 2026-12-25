@@ -74,6 +74,7 @@ export function Rooms({ project }: { project: string }) {
                       </p>
                     )}
                     <div className="mt-auto flex flex-wrap items-center gap-2 pt-4">
+                      <span className={tag}>{r.server}</span>
                       {r.kind && <span className="rounded bg-accent-wash px-2 py-0.5 text-sm text-accent">{r.kind}</span>}
                       {r.private && <span className={tag}>{t("rooms.private")}</span>}
                       {r.has_password && <span className={tag}>{t("rooms.password")}</span>}

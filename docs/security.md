@@ -52,6 +52,15 @@ never be there. RustMesh stores only a hash of it and cannot show it again.
 - What goes wrong is written in the project's log. Players only see `script_error`.
 - Whoever has the private key can deploy code that runs on your server, inside those limits.
 
+## Clusters
+
+- Servers know each other by their certificates, exchanged when linking with a key that works
+  once. The link is encrypted (QUIC with TLS 1.3), and the database is never open to the
+  network: the standby's copy travels inside the link.
+- A node can read and change the data of your projects, because its scripts need to. Link only
+  machines that you control.
+- The standby has all your data and the key that signs sessions. Protect it like the main one.
+
 ## Server
 
 - The console has its own port, so you can keep it off the internet.
