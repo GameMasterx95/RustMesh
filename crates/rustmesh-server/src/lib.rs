@@ -5,12 +5,14 @@ pub mod google;
 pub mod http;
 pub mod metrics;
 pub mod rooms;
+pub mod scripts;
 
 use config::Config;
 use metrics::Metrics;
 use redis::aio::ConnectionManager;
 use rustmesh_core::{Error, MIGRATOR, Result, admins, limiter::Limiter, tokens::Signer};
 use rustmesh_realtime::Rooms;
+use rustmesh_runtime::Scripts;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::{sync::Arc, time::Duration};
 
@@ -21,6 +23,7 @@ pub struct AppState {
     pub signer: Arc<Signer>,
     pub google: Arc<google::Google>,
     pub rooms: Arc<Rooms>,
+    pub scripts: Arc<Scripts>,
     pub metrics: Arc<Metrics>,
     pub trust_proxy: bool,
     pub public_url: Option<String>,
@@ -43,12 +46,14 @@ impl AppState {
         rooms::keep_tidy(&rooms);
         let metrics = Metrics::start(c.data_dir.clone(), &rooms);
         admins::seed(&db, set(&c.admin_user).as_deref(), set(&c.admin_password).as_deref()).await?;
+        let scripts = Scripts::new(db.clone())?;
         Ok(Self {
             db,
             limiter,
             signer,
             google,
             rooms,
+            scripts,
             metrics,
             trust_proxy: c.trust_proxy,
             public_url: set(&c.public_url),

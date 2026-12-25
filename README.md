@@ -1,13 +1,13 @@
 # RustMesh
 
 An open source game backend you host yourself, written in Rust. One server handles
-player accounts, saved data and real-time rooms for all your games, each in its own isolated
-project.
+player accounts, saved data, real-time rooms and your own server code for all your games,
+each in its own isolated project.
 
 ![Dashboard with players online, rooms, processor, memory and network in real time](docs/images/dashboard.jpg)
 
-> **Status: early development.** Accounts, saved data, rooms and the JavaScript and Rust
-> clients work today. Server scripts and clustering are next; see the [roadmap](#roadmap).
+> **Status: early development.** Accounts, saved data, rooms, server scripts and the
+> JavaScript and Rust clients work today. Clustering is next; see the [roadmap](#roadmap).
 
 ## What works now
 
@@ -18,6 +18,8 @@ project.
   search, all-or-nothing batches, and versions so two devices never overwrite each other.
 - **Real-time rooms** for up to 100 players: public or private, with a code to share, a
   password, a host, shared state, and a way back for those who lose the connection.
+- **Server scripts in Rust**, sandboxed with WebAssembly: functions for your game to call,
+  hooks, and rooms whose rules nobody can cheat. Deploy and roll back without a restart.
 - **Clients** for JavaScript/TypeScript and Rust that keep the player signed in and in the room.
 - **Web console** in English and Spanish: a live dashboard with processor, memory, network and
   players online; rooms as they happen; and your projects, players and data.
@@ -29,6 +31,8 @@ project.
 | ![Player list showing email, Google and guest accounts](docs/images/players.jpg) | ![Shop, level and season objects as JSON](docs/images/data.jpg) |
 | **Rooms, live** | **All your games** |
 | ![Four rooms with their players and hosts](docs/images/rooms.jpg) | ![The console listing three game projects](docs/images/projects.jpg) |
+| **Your code on the server** | |
+| ![A script's functions, live log and versions](docs/images/scripts.jpg) | |
 | **Ways to sign in** | **What a game needs to connect** |
 | ![Email on, Google off, guest on](docs/images/login.jpg) | ![Project ID, server address and test commands](docs/images/overview.jpg) |
 
@@ -100,7 +104,28 @@ room.on("message", (m) => moveShip(m.from, m.json()));
 room.send(1, { x: 10, y: 20 });
 ```
 
-Saving in Rust:
+Keep what matters on the server, in Rust. The game only asks:
+
+```rust
+#[rpc]
+fn buy_sword(ctx: &Ctx, _: ()) -> Result<u32> {
+    storage::update(Owner::Player(&ctx.player()?.id), "server_wallet", "coins", |coins: &mut u32| {
+        if *coins < 120 {
+            bail!("not_enough_coins", "a sword costs 120");
+        }
+        *coins -= 120;
+        Ok(())
+    })
+}
+```
+
+```ts
+const coinsLeft = await mesh.rpc("buy_sword");
+```
+
+[Writing scripts](docs/scripts.md) starts with `rmesh new` and `rmesh deploy`.
+
+Saving from a Rust game:
 
 ```rust
 let mesh = RustMesh::new("http://localhost:7400", "prj_…")?;
@@ -109,6 +134,7 @@ mesh.set("progress", "slot1", &Progress { level: 7, hp: 80 }).await?;
 ```
 
 [Installing the clients](docs/clients.md) takes a minute. To see it working, try
+[coin-arena](examples/coin-arena), a race with its rules on the server,
 [star-chase](examples/star-chase), a game for up to eight players, or
 [cloud-save](examples/cloud-save), a save that follows you between devices.
 
@@ -134,6 +160,7 @@ Run them in the `RustMesh` folder.
 - [Player accounts and ways to sign in](docs/accounts.md)
 - [Saved data](docs/storage.md)
 - [Rooms](docs/rooms.md)
+- [Server scripts](docs/scripts.md)
 - [OpenAPI document](crates/rustmesh-server/openapi.yaml), also served at `/openapi.yaml`
 - [Configuration, HTTPS and backups](docs/operations.md)
 - [Security model](docs/security.md)
@@ -144,7 +171,7 @@ Run them in the `RustMesh` folder.
 1. **Projects and player accounts** (done)
 2. **Login methods, saved data, JavaScript/TypeScript and Rust clients** (done)
 3. **Real-time rooms and the live dashboard** (done)
-4. Server scripts in Rust, sandboxed with WebAssembly
+4. **Server scripts in Rust, sandboxed with WebAssembly** (done)
 5. Clusters: many servers, matchmaking and balancing by ping and load
 6. Friends, chat, groups and leaderboards
 7. Script editor in the console

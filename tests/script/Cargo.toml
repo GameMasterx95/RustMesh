@@ -1,0 +1,12 @@
+[package]
+name = "test-script"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rustmesh-sdk = { path = "../../crates/rustmesh-sdk" }
+serde = { version = "1", features = ["derive"] }

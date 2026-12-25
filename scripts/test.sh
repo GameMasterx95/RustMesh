@@ -11,6 +11,8 @@ rust() {
   cargo fmt --check
   cargo clippy --workspace --all-targets -- -D warnings
   compose up -d --wait
+  cargo build --release --target wasm32-wasip2 --manifest-path tests/script/Cargo.toml
+  cargo build --release --target wasm32-wasip2 --manifest-path examples/coin-arena/Cargo.toml
   cargo build --bin rustmesh
   cargo test --workspace --no-fail-fast &
   tests=$!

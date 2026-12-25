@@ -535,6 +535,13 @@ impl RustMesh {
         self.page("/data", List { owner: Owner::Me, ..options }).await
     }
 
+    /// Calls a function of the project's server script.
+    pub async fn rpc<T: DeserializeOwned>(&self, name: &str, body: &impl Serialize) -> Result<T> {
+        let path = format!("/rpc/{}", segment(name));
+        let reply = self.call(Method::POST, &path, &[], Some(serde_json::to_value(body)?)).await?;
+        Ok(serde_json::from_value(reply)?)
+    }
+
     // Rooms --------------------------------------------------------------------------
 
     /// Creates a room and enters it as its host.

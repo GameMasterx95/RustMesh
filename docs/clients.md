@@ -12,10 +12,10 @@ git clone https://github.com/GameMasterx95/RustMesh.git
 cd RustMesh/clients/js && pnpm install && pnpm pack
 ```
 
-That creates `rustmesh-client-0.3.0.tgz`. In your game's folder:
+That creates `rustmesh-client-0.4.0.tgz`. In your game's folder:
 
 ```bash
-npm install /path/to/rustmesh-client-0.3.0.tgz
+npm install /path/to/rustmesh-client-0.4.0.tgz
 ```
 
 ```ts
@@ -41,6 +41,7 @@ try {
 | `mesh.storage` | `get`, `set`, `delete`, `list`, `batch` |
 | `mesh.data` | `get`, `list` |
 | `mesh.rooms` | `create`, `join`, `list`; see [Rooms](rooms.md) |
+| `mesh.rpc` | Calls a function of your [server script](scripts.md) |
 
 The session is kept in `localStorage`. Elsewhere it lives in memory, unless you pass a
 `store` with `getItem`, `setItem` and `removeItem`.
@@ -74,6 +75,8 @@ brings it back at the next start. Save it again when the game closes, because it
 time it is renewed.
 
 For real-time play, see [Rooms](rooms.md#in-rust).
+
+`mesh.rpc::<Reply>("name", &request)` calls a function of your [server script](scripts.md).
 
 For guests, create an id once with `new_device_id()`, keep it, and pass it to `login_guest`.
 

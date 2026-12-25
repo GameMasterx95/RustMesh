@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Coin arena · RustMesh example</title>
+    <style>
+      :root { font: 17px/1.5 system-ui, sans-serif; color: #e9efe9; background: #10231c; }
+      body { max-width: 50rem; margin: 0 auto; padding: 1.25rem 1rem; }
+      h1 { margin: 0; font-size: 1.6rem; }
+      input, button { font: inherit; padding: 0.55rem 0.9rem; border-radius: 6px; border: 1px solid #3d6353; background: #183329; color: inherit; }
+      button { cursor: pointer; }
+      button.main { background: #ffd166; border-color: #ffd166; color: #1b1505; font-weight: 600; }
+      .row { display: flex; flex-wrap: wrap; gap: 0.6rem; margin: 1rem 0; align-items: center; }
+      canvas { width: 100%; background: #0a1712; border-radius: 8px; touch-action: none; display: block; }
+      #shop button::before { content: ""; display: inline-block; width: 0.9em; height: 0.9em; border-radius: 50%; margin-right: 0.5em; background: var(--c); }
+      #shop button[aria-pressed="true"] { outline: 2px solid #ffd166; }
+      #status { min-height: 1.6em; color: #b7cdc1; }
+      ul { list-style: none; padding: 0; margin: 0; }
+      [hidden] { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <h1>Coin arena</h1>
+    <p id="status" role="status"></p>
+    <section id="lobby" hidden>
+      <p>You have <strong id="coins">0</strong> coins.</p>
+      <div id="shop" class="row"></div>
+      <div class="row">
+        <input id="name" maxlength="20" placeholder="Your name" aria-label="Your name" />
+        <button id="play" class="main">Play</button>
+      </div>
+    </section>
+    <section id="game" hidden>
+      <div class="row"><strong id="time"></strong><ul id="scores" class="row"></ul></div>
+      <canvas id="view" width="800" height="500"></canvas>
+      <p>Move with the arrows or WASD, or drag on the board.</p>
+    </section>
+
+    <script type="module">
+      import { RustMesh } from "../../clients/js/dist/index.js";
+
+      const $ = (id) => document.getElementById(id);
+      const say = (text) => ($("status").textContent = text);
+      const COLORS = { "#06d6a0": 0, "#4cc9f0": 20, "#c77dff": 40, "#ffd166": 80 };
+      const [DIRECTION, WORLD, RESULT] = [1, 2, 3];
+
+      const query = new URLSearchParams(location.search);
+      const project = query.get("project");
+      if (!project) say("Add ?project=YOUR_PROJECT_ID to the address of this page.");
+      else {
+        const mesh = new RustMesh({ url: query.get("url") ?? "http://localhost:7400", project });
+        start(mesh).catch((e) =>
+          say({ method_disabled: "Turn on Guest in the project's Login tab.", not_found: "Deploy the script first." }[e.code] ?? e.message),
+        );
+      }
+
+      async function start(mesh) {
+        if (!(await mesh.auth.isSignedIn())) await mesh.auth.guest();
+        $("name").value = (await mesh.players.me()).display_name ?? "";
+        const guard = (action) => async () => {
+          try {
+            await action();
+          } catch (e) {
+            say(e.message);
+          }
+        };
+        function show(profile) {
+          $("coins").textContent = profile.coins;
+          $("shop").replaceChildren(
+            ...Object.entries(COLORS).map(([color, price]) => {
+              const b = document.createElement("button");
+              b.style.setProperty("--c", color);
+              b.setAttribute("aria-pressed", color === profile.color);
+              b.textContent = price ? `${price} coins` : "Free";
+              // Sends only what the player wants. The script knows the price and the coins.
+              b.onclick = guard(async () => (show(await mesh.rpc("buy_color", color)), say("It looks good on you.")));
+              return b;
+            }),
+          );
+        }
+        async function lobby(message = "") {
+          show(await mesh.rpc("profile"));
+          $("game").hidden = true;
+          $("lobby").hidden = false;
+          say(message);
+        }
+        $("play").onclick = guard(async () => {
+          await mesh.players.update({ display_name: $("name").value.trim() || "Racer" });
+          // Any race with a free seat, or a new one.
+          const [open] = (await mesh.rooms.list({ where: { game: "coin-arena" } })).filter((r) => r.kind === "race");
+          const room = open
+            ? await mesh.rooms.join(open.id)
+            : await mesh.rooms.create({ kind: "race", metadata: { game: "coin-arena" }, params: { seconds: Number(query.get("seconds")) || 60 } });
+          play(room, lobby);
+        });
+        await lobby();
+      }
+
+      function play(room, done) {
+        $("lobby").hidden = true;
+        $("game").hidden = false;
+        say("");
+        const pen = $("view").getContext("2d");
+        const keys = new Set();
+        const drawn = new Map();
+        let world = { racers: [], coins: [], left: 0 };
+        let drag = null;
+        let result = "";
+
+        room.on("message", (m) => {
+          if (m.op === WORLD) {
+            world = m.json();
+            $("time").textContent = `${world.left} s`;
+            $("scores").replaceChildren(
+              ...world.racers.map((r) => {
+                const li = document.createElement("li");
+                li.textContent = `${r.name}: ${r.coins}`;
+                return li;
+              }),
+            );
+          }
+          if (m.op === RESULT) {
+            const [best] = m.json().sort((a, b) => b.coins - a.coins);
+            const mine = m.json().find((r) => r.slot === room.slot)?.coins ?? 0;
+            result = `${best.slot === room.slot ? "You win!" : `${best.name} wins.`} You take home ${mine} coins.`;
+          }
+        });
+        room.on("close", (why) => {
+          clearInterval(timer);
+          removeEventListener("keydown", key);
+          removeEventListener("keyup", key);
+          // The script pays right after closing.
+          setTimeout(() => done(result || `The race ended (${why}).`), 300);
+        });
+        room.on("reconnecting", () => say("Connection lost. Trying to come back…"));
+        room.on("reconnected", () => say("You are back."));
+
+        const DIRECTIONS = { ArrowLeft: [-1, 0], KeyA: [-1, 0], ArrowRight: [1, 0], KeyD: [1, 0], ArrowUp: [0, -1], KeyW: [0, -1], ArrowDown: [0, 1], KeyS: [0, 1] };
+        function key(e) {
+          if (!DIRECTIONS[e.code]) return;
+          e.preventDefault();
+          if (e.type === "keydown") keys.add(e.code);
+          else keys.delete(e.code);
+        }
+        addEventListener("keydown", key);
+        addEventListener("keyup", key);
+        $("view").onpointerdown = $("view").onpointermove = (e) => {
+          const box = $("view").getBoundingClientRect();
+          drag = e.buttons ? { x: ((e.clientX - box.left) / box.width) * 800, y: ((e.clientY - box.top) / box.height) * 500 } : null;
+        };
+        $("view").onpointerup = $("view").onpointerleave = () => (drag = null);
+
+        let sent = "";
+        const timer = setInterval(() => {
+          let [x, y] = [0, 0];
+          for (const k of keys) (x += DIRECTIONS[k][0]), (y += DIRECTIONS[k][1]);
+          const me = world.racers.find((r) => r.slot === room.slot);
+          if (drag && me && Math.hypot(drag.x - me.x, drag.y - me.y) > 12) [x, y] = [drag.x - me.x, drag.y - me.y];
+          const push = new Float32Array([x, y]);
+          if (String(push) !== sent && room.send(DIRECTION, push)) sent = String(push);
+        }, 50);
+
+        function disc(x, y, r, color) {
+          pen.fillStyle = color;
+          pen.beginPath();
+          pen.arc(x, y, r, 0, 7);
+          pen.fill();
+        }
+        let last = performance.now();
+        requestAnimationFrame(function frame(time) {
+          if (room.status === "closed") return;
+          const t = 1 - Math.exp((last - time) * 0.018);
+          last = time;
+          pen.clearRect(0, 0, 800, 500);
+          for (const [x, y] of world.coins) {
+            disc(x, y, 9, "#ffd166");
+            disc(x, y, 5, "#e0a82e");
+          }
+          for (const r of world.racers) {
+            // The server speaks 20 times per second; this glides in between.
+            const p = drawn.get(r.slot) ?? { x: r.x, y: r.y };
+            p.x += (r.x - p.x) * t;
+            p.y += (r.y - p.y) * t;
+            drawn.set(r.slot, p);
+            disc(p.x, p.y, 16, r.color);
+            pen.fillStyle = "#e9efe9";
+            pen.font = "14px system-ui";
+            pen.textAlign = "center";
+            pen.fillText(r.slot === room.slot ? "you" : r.name, p.x, p.y - 24);
+          }
+          requestAnimationFrame(frame);
+        });
+      }
+    </script>
+  </body>
+</html>

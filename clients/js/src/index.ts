@@ -336,6 +336,11 @@ export class RustMesh {
     return Room.open(`${base.replace(/^http/, "ws")}/rooms/socket`, ticket, room);
   }
 
+  /** Calls a function of the project's server script. */
+  rpc<T = unknown>(name: string, body: unknown = null): Promise<T> {
+    return this.#call<T>("POST", `/rpc/${enc(name)}`, body);
+  }
+
   /** Places where players play together. */
   readonly rooms = {
     /** Creates a room and enters it as its host. */

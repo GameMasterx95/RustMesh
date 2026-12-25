@@ -34,6 +34,8 @@ const SELECT: &str = "SELECT p.id, p.name, p.image IS NOT NULL AS has_image, p.r
 pub struct Access {
     pub registration_open: bool,
     pub allowed_origins: Vec<String>,
+    /// The script version in use, if any.
+    pub script_version: Option<i32>,
 }
 
 fn clean_name(name: &str) -> Result<&str> {
@@ -103,11 +105,13 @@ pub async fn get(db: &PgPool, id: &ProjectId) -> Result<Project> {
 }
 
 pub async fn access(db: &PgPool, id: &ProjectId) -> Result<Access> {
-    sqlx::query_as("SELECT registration_open, allowed_origins FROM projects WHERE id = $1")
-        .bind(id)
-        .fetch_optional(db)
-        .await?
-        .ok_or(Error::NotFound("project"))
+    sqlx::query_as(
+        "SELECT registration_open, allowed_origins, script_version FROM projects WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?
+    .ok_or(Error::NotFound("project"))
 }
 
 pub async fn update(

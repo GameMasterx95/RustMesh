@@ -5,6 +5,8 @@ export interface RoomInfo {
   /** Six characters to share with friends. */
   code: string;
   name: string | null;
+  /** Set when the project's script runs the room. Then nobody is the host. */
+  kind: string | null;
   private: boolean;
   has_password: boolean;
   /** Whether new players may enter. */
@@ -27,6 +29,10 @@ export interface NewRoom {
   metadata?: Record<string, unknown>;
   /** How long a lost player keeps their place. 30 unless you say otherwise. */
   reconnect_seconds?: number;
+  /** A kind of room of the project's script, whose rules run on the server. */
+  kind?: string;
+  /** For the script that runs the room. */
+  params?: unknown;
 }
 
 export interface JoinRequest {
@@ -47,7 +53,7 @@ export interface RoomPlayer {
 }
 
 export interface RoomMessage {
-  /** Slot of the sender, set by the server. */
+  /** Slot of the sender, set by the server. `0` is the script that runs the room. */
   from: number;
   /** The number you chose for this kind of message. */
   op: number;
@@ -72,7 +78,7 @@ export interface RoomEvents {
   reconnecting: void;
   /** Back in the room. Messages sent meanwhile are lost; `state` and `players` are current. */
   reconnected: void;
-  /** The end: `left`, `kicked`, `room_closed`, `replaced`, `signed_out`, `rate_limited`, `server_restart` or `lost`. */
+  /** The end: `left`, `kicked`, `room_closed`, `replaced`, `signed_out`, `rate_limited`, `script_error`, `server_restart` or `lost`. */
   close: string;
   /** The server refused something, e.g. `not_host`. */
   error: RustMeshError;
@@ -143,7 +149,8 @@ export class Room {
 
   /**
    * Sends data to the other players, to all including yourself, or to one slot. Bytes go as
-   * they are and anything else as JSON. Returns `false` if not connected right now.
+   * they are and anything else as JSON. In a room run by a script, everything goes to the
+   * script and nowhere else. Returns `false` if not connected right now.
    */
   send(op: number, data: unknown = new Uint8Array(), to: Target = "others"): boolean {
     if (this.status !== "connected" || this.#socket?.readyState !== 1) return false;

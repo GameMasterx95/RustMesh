@@ -3,6 +3,7 @@ use crate::{
     AppState,
     api::{Batch, ListQuery, NewPassword, ObjectsQuery, PatchPlayer, find_objects},
     http::{ApiError, ApiResult, Body, ClientIp, Params, Search},
+    scripts::{self, Activate, DeployQuery, LogsQuery},
 };
 use axum::{
     Extension, Json, Router,
@@ -24,6 +25,7 @@ use rustmesh_core::{
     projects::{self, Project},
     storage::{self, Caller, Op, Scope},
 };
+use rustmesh_runtime::MAX_SCRIPT_BYTES;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -53,6 +55,14 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{project}/rooms", get(list_rooms))
         .route("/projects/{project}/rooms/{room}", delete(close_room))
         .route("/projects/{project}/rooms/{room}/players/{player}", delete(kick_player))
+        .route(
+            "/projects/{project}/scripts",
+            get(list_scripts)
+                .put(activate_script)
+                .post(deploy_script)
+                .layer(DefaultBodyLimit::max(MAX_SCRIPT_BYTES + 1)),
+        )
+        .route("/projects/{project}/scripts/logs", get(script_logs))
         .route("/online", get(online))
         .route("/dashboard", get(dashboard))
         .route("/totals", get(totals))
@@ -548,6 +558,42 @@ async fn kick_player(
     let target = player.to_string();
     audit::record(&s.db, &admin.username, "room.kick", Some(&id), Some(&target), &ip).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_scripts(
+    State(s): State<AppState>,
+    Params(id): Params<String>,
+) -> ApiResult<Json<Value>> {
+    scripts::list_of(&s, &ProjectId::parse(&id)?).await
+}
+
+async fn deploy_script(
+    State(s): State<AppState>,
+    Extension(admin): Extension<Admin>,
+    Params(id): Params<String>,
+    Search(q): Search<DeployQuery>,
+    ClientIp(ip): ClientIp,
+    wasm: Result<Bytes, axum::extract::rejection::BytesRejection>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    scripts::deploy_to(&s, &ProjectId::parse(&id)?, wasm, q, &admin.username, &ip).await
+}
+
+async fn activate_script(
+    State(s): State<AppState>,
+    Extension(admin): Extension<Admin>,
+    Params(id): Params<String>,
+    ClientIp(ip): ClientIp,
+    Body(b): Body<Activate>,
+) -> ApiResult<StatusCode> {
+    scripts::activate_in(&s, &ProjectId::parse(&id)?, b, &admin.username, &ip).await
+}
+
+async fn script_logs(
+    State(s): State<AppState>,
+    Params(id): Params<String>,
+    Search(q): Search<LogsQuery>,
+) -> ApiResult<Json<Value>> {
+    Ok(scripts::logs_of(&s, &ProjectId::parse(&id)?, q))
 }
 
 /// Players connected and rooms in use, by project id.

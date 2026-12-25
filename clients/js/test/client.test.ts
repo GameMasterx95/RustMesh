@@ -1,7 +1,7 @@
 // Runs the client against a real server. Needs compose.test.yml up and a built server:
 // scripts/test.sh takes care of both.
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { type Socket, connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -308,4 +308,26 @@ test("says why a room ended", async () => {
   line.cut(true);
   expect(await ended).toBe("lost");
   line.stop();
+});
+
+test("calls the project's script and plays by its rules", async () => {
+  const wasm = readFileSync(join(root, "tests/script/target/wasm32-wasip2/release/test_script.wasm"));
+  const made = await admin("POST", "/projects", { name: "Scripted" });
+  const base = `${url}/v1/${made.project.id}`;
+  const headers = { authorization: `Bearer ${made.private_key}` };
+  const deployed = await fetch(`${base}/server/scripts`, { method: "POST", headers, body: wasm });
+  expect(deployed.status).toBe(201);
+  const mesh = new RustMesh({ url, project: made.project.id, store: new Store() });
+  await mesh.auth.register({ email: "ana@example.com", password: PASSWORD, username: "ana" });
+  expect(await mesh.rpc<number>("buy", { price: 30 })).toBe(70);
+  await expect(mesh.rpc("buy", { price: 500 })).rejects.toEqual(fails("not_enough_coins"));
+  await expect(mesh.rpc("crash")).rejects.toEqual(fails("script_error"));
+
+  const room = await mesh.rooms.create({ kind: "arena", params: { level: 2 } });
+  expect([room.info.kind, room.isHost, room.state.level]).toEqual(["arena", false, 2]);
+  const welcome = await once(room, "message");
+  expect([welcome.from, welcome.json().welcome]).toEqual([0, "ANA"]);
+  const ended = once(room, "close");
+  room.send(13);
+  expect(await ended).toBe("script_error");
 });

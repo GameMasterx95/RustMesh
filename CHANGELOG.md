@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0
+
+- Server scripts in Rust: functions for games to call, hooks, and rooms run by the server.
+  Sandboxed, with limits on memory and time.
+- `rmesh`, a tool to create, deploy and roll back scripts and to follow their log.
+- Console: a Scripts tab with versions and a live log.
+- Both clients can call functions and open rooms run by a script.
+- Example: coin-arena, a race with its rules on the server.
+
 ## 0.3.1
 
 - The installer turns on BBR for RustMesh when the kernel has it, and the dashboard shows it.

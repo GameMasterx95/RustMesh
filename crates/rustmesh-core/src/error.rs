@@ -15,6 +15,12 @@ pub enum Error {
     Conflict { code: &'static str, message: &'static str },
     #[error("too many attempts, retry in {retry_after} seconds")]
     RateLimited { retry_after: u64 },
+    /// The project's own script refused, with a code of its choosing.
+    #[error("{message}")]
+    Refused { code: String, message: String },
+    /// The script crashed or took too long. Details are in the script's log.
+    #[error("the game's script failed")]
+    ScriptFailed,
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("valkey error: {0}")]

@@ -1241,3 +1241,271 @@ async fn the_dashboard_has_live_figures() {
         assert_eq!(s.console(Method::GET, path, Value::Null).await.0, 401);
     }
 }
+
+/// Built by scripts/test.sh, or with
+/// `cargo build --release --target wasm32-wasip2 --manifest-path tests/script/Cargo.toml`.
+fn test_script() -> Vec<u8> {
+    let path = "../../tests/script/target/wasm32-wasip2/release/test_script.wasm";
+    std::fs::read(path).expect("build tests/script first")
+}
+
+impl Server {
+    async fn deploy(&self, project: &str, key: &str, wasm: Vec<u8>) -> (StatusCode, Value) {
+        let req = self
+            .http
+            .post(format!("{}/v1/{project}/server/scripts?note=test", self.api))
+            .bearer_auth(key)
+            .body(wasm);
+        self.send(req, Value::Null).await
+    }
+
+    async fn rpc(&self, project: &str, name: &str, who: &Value, body: Value) -> (u16, Value) {
+        self.play(Method::POST, project, &format!("/rpc/{name}"), who, body).await
+    }
+
+    async fn logs(&self, project: &str) -> String {
+        let path = format!("/projects/{project}/scripts/logs");
+        self.console(Method::GET, &path, Value::Null).await.1.to_string()
+    }
+}
+
+#[tokio::test]
+async fn scripts_answer_calls_and_run_hooks() {
+    let s = Server::ready().await;
+    let (p, key) = s.project("Game").await;
+    let early = s.register(&p, "early@example.com", None).await;
+    assert_eq!(s.rpc(&p, "echo", &early, json!(1)).await.0, 404);
+    let (st, v) = s.deploy(&p, &key, test_script()).await;
+    assert_eq!((st.as_u16(), &v["version"], &v["active"]), (201, &json!(1), &json!(true)), "{v}");
+    assert_eq!(v["manifest"]["rooms"], json!([{"kind": "arena", "tick_rate": 20}]));
+
+    let body = json!({"a": [1, "ñ", null]});
+    assert_eq!(s.rpc(&p, "echo", &early, body.clone()).await, (200, body));
+    assert_eq!(s.rpc(&p, "missing", &early, json!(1)).await.0, 404);
+    // Registering goes through both hooks: a changed name and a present.
+    let ana = s.register(&p, "ana@example.com", Some("ana")).await;
+    assert_eq!(ana["player"]["username"], "ANA");
+    assert_eq!(s.rpc(&p, "who", &ana, json!(null)).await.1["email"], "ana@example.com");
+    let banned = json!({"email": "x@banned.example", "password": PASS});
+    let (st, v) = s.api(Method::POST, &format!("{p}/auth/register"), None, banned).await;
+    assert_eq!((st.as_u16(), code(&v)), (400, "domain_banned"));
+
+    // Coins can be spent through the script and in no other way, even all at once.
+    let (st, v) = s.play(Method::PUT, &p, "/storage/wallet/coins", &ana, json!({"value": 9})).await;
+    assert_eq!((st, code(&v)), (403, "read_only"));
+    let buys: Vec<_> = (0..6).map(|_| s.rpc(&p, "buy", &ana, json!({"price": 30}))).collect();
+    let mut paid = 0;
+    for r in futures_util::future::join_all(buys).await {
+        match r {
+            (200, _) => paid += 1,
+            (400, v) => assert_eq!(code(&v), "not_enough_coins"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(paid, 3);
+    let id = ana["player"]["id"].clone();
+    let (_, v) = s.rpc(&p, "find", &early, id).await;
+    assert_eq!((&v["coins"], &v["player"]["username"]), (&json!(10), &json!("ANA")));
+    let (st, v) = s.rpc(&p, "buy", &ana, json!({"cost": 1})).await;
+    assert_eq!((st, code(&v)), (400, "invalid_request"));
+
+    let save = async |path: &str, value: Value| {
+        s.play(Method::PUT, &p, path, &ana, json!({"value": value})).await
+    };
+    save("/storage/scores/best", json!(999_999)).await;
+    let (_, v) = s.play(Method::GET, &p, "/storage/scores/best", &ana, Value::Null).await;
+    assert_eq!(v["value"], 1000);
+    assert_eq!(code(&save("/storage/forbidden/x", json!(1)).await.1), "not_here");
+
+    // The backend is told apart from players.
+    assert_eq!(code(&s.rpc(&p, "backend_only", &ana, json!(null)).await.1), "backend_only");
+    let path = format!("{p}/server/rpc/backend_only");
+    assert_eq!(s.api(Method::POST, &path, Some(&key), json!(null)).await.1, "yes");
+    let path = format!("{p}/server/rpc/who");
+    let (_, v) = s.api(Method::POST, &path, Some(&key), json!(null)).await;
+    assert_eq!(code(&v), "player_required");
+}
+
+#[tokio::test]
+async fn scripts_cannot_escape_or_hurt_others() {
+    let s = Server::ready().await;
+    let (a, key_a) = s.project("A").await;
+    let (b, key_b) = s.project("B").await;
+    let in_b = s.register(&b, "bob@example.com", None).await;
+    s.play(Method::PUT, &b, "/storage/wallet/coins", &in_b, json!({"value": 5})).await;
+    assert_eq!(s.deploy(&a, &key_a, test_script()).await.0, 201);
+    let ana = s.register(&a, "ana@example.com", None).await;
+
+    assert_eq!(
+        s.rpc(&a, "escape", &ana, json!(null)).await.1,
+        json!({"files": [], "net": false, "write": false, "env": 0, "args": 0})
+    );
+    // Nothing of project B can be seen, even knowing the ids.
+    let (_, v) = s.rpc(&a, "find", &ana, in_b["player"]["id"].clone()).await;
+    assert_eq!(v, json!({"player": null, "coins": null, "objects": 1}));
+    assert_eq!(s.rpc(&b, "echo", &in_b, json!(1)).await.0, 404);
+    let path = format!("{b}/server/scripts");
+    assert_eq!(s.api(Method::GET, &path, Some(&key_a), Value::Null).await.0, 401);
+    // Memory does not pass from one call to the next.
+    for _ in 0..3 {
+        assert_eq!(s.rpc(&a, "remember", &ana, json!(null)).await.1, 0);
+    }
+
+    // While one script spins for ever, everything else goes on.
+    let spin = s.rpc(&a, "spin", &ana, json!(null));
+    let others = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let start = std::time::Instant::now();
+        for i in 0..20 {
+            assert_eq!(s.rpc(&a, "echo", &ana, json!(i)).await.1, i);
+            assert_eq!(s.me(&b, &in_b).await, 200);
+        }
+        start.elapsed()
+    };
+    let ((st, v), took) = tokio::join!(spin, others);
+    assert_eq!((st, code(&v)), (500, "script_error"));
+    assert!(took.as_secs_f32() < 3.0, "{took:?}");
+
+    for (name, body) in [
+        ("hog", json!(null)),
+        ("dig", json!(100_000_000)),
+        ("crash", json!(null)),
+        ("shout", json!(2_000_000)),
+    ] {
+        let (st, v) = s.rpc(&a, name, &ana, body).await;
+        assert_eq!((st, code(&v)), (500, "script_error"), "{name}");
+        assert!(!v.to_string().contains("secret"));
+    }
+    assert_eq!(code(&s.rpc(&a, "odd_code", &ana, json!(null)).await.1), "refused");
+    assert_eq!(s.rpc(&a, "echo", &ana, json!("alive")).await.1, "alive");
+    // The details are for the project's log only.
+    let logs = s.logs(&a).await;
+    for expected in ["secret detail", "took too long", "not JSON of up to 1 MB"] {
+        assert!(logs.contains(expected), "{expected}: {logs}");
+    }
+    assert!(!s.logs(&b).await.contains("secret"));
+    let (st, v) = s.deploy(&b, &key_b, b"\0asm\x01\0\0\0".to_vec()).await;
+    assert_eq!((st.as_u16(), code(&v)), (400, "invalid_script"));
+    let mut broken = test_script();
+    broken.truncate(5000);
+    assert_eq!(code(&s.deploy(&b, &key_b, broken).await.1), "invalid_script");
+}
+
+#[tokio::test]
+async fn scripts_run_rooms_with_their_own_rules() {
+    let s = Server::ready().await;
+    let (p, key) = s.project("Game").await;
+    let early = s.register(&p, "early@example.com", None).await;
+    let new = |level: u32| json!({"kind": "arena", "params": {"level": level}});
+    assert_eq!(s.play(Method::POST, &p, "/rooms", &early, new(1)).await.0, 404);
+    s.deploy(&p, &key, test_script()).await;
+    let ana = s.register(&p, "ana@example.com", Some("ana")).await;
+    let leo = s.register(&p, "leo@example.com", Some("leo")).await;
+    let grumpy = s.register(&p, "g@example.com", Some("grumpy")).await;
+    let (st, v) = s.play(Method::POST, &p, "/rooms", &ana, new(99)).await;
+    assert_eq!((st, code(&v)), (400, "no_such_level"));
+
+    let (room, mut a, hello) = s.enter(&p, &ana, new(3)).await;
+    assert_eq!(
+        (&room["kind"], &hello["state"]),
+        (&json!("arena"), &json!({"level": 3, "by": "ANA"}))
+    );
+    assert_eq!(hello["players"][0]["host"], false);
+    let from_script = |m: Ws| match m {
+        Ws::Binary(b) => {
+            assert_eq!(&b[2..4], [0, 0], "the script is slot 0");
+            (b[0], serde_json::from_slice::<Value>(&b[4..]).unwrap())
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(from_script(a.next().await), (1, json!({"welcome": "ANA", "number": 1})));
+    let (st, v) =
+        s.play(Method::POST, &p, "/rooms/join", &grumpy, json!({"room": room["id"]})).await;
+    assert_eq!((st, code(&v)), (400, "too_grumpy"));
+    let (_, mut l, _) = s.enter(&p, &leo, json!({"room": room["id"]})).await;
+    a.until("player").await;
+    assert_eq!(from_script(l.next().await).1["number"], 2);
+
+    // What a player sends reaches the script, which decides what others see.
+    a.data(&[99, 0, 0, 0, 1]).await;
+    a.data(&[10, 0, 255, 255, 1, 2, 3]).await;
+    for ws in [&mut a, &mut l] {
+        assert_eq!(from_script(ws.next().await), (10, json!({"from": 1, "bytes": 3})));
+    }
+    a.send(json!({"type": "update", "state": {"level": 9}})).await;
+    assert_eq!(a.until("error").await["code"], "not_host");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    a.data(&[11, 0, 0, 0]).await;
+    let ticks = from_script(a.next().await).1.as_u64().unwrap();
+    assert!((8..=40).contains(&ticks), "{ticks} ticks");
+
+    drop(l);
+    a.until("player").await;
+    assert_eq!(from_script(a.next().await), (3, json!(false)));
+
+    // A new version leaves this room with its own, and it still ends properly.
+    let (_, v) = s.deploy(&p, &key, test_script()).await;
+    assert_eq!(v["version"], 2);
+    a.data(&[15, 0, 0, 0]).await;
+    assert_eq!(a.closed().await.1, "room_closed");
+    let path = format!("/projects/{p}/storage?collection=results");
+    let mut joined = Value::Null;
+    for _ in 0..50 {
+        joined = s.console(Method::GET, &path, Value::Null).await.1["objects"][0]["value"].clone();
+        if !joined.is_null() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(joined, json!({"joined": 2}));
+
+    // Broken rooms close by themselves, and only them.
+    let (_, mut good, _) = s.enter(&p, &leo, new(1)).await;
+    from_script(good.next().await);
+    for op in [12u8, 13] {
+        let (_, mut bad, _) = s.enter(&p, &ana, new(1)).await;
+        bad.data(&[op, 0, 0, 0]).await;
+        assert_eq!(bad.closed().await, (4000, "script_error".into()));
+    }
+    good.data(&[14, 0, 0, 0]).await;
+    assert_eq!(good.closed().await.1, "kicked");
+    assert!(s.logs(&p).await.contains("room crash"));
+}
+
+#[tokio::test]
+async fn script_versions_can_go_back_and_off() {
+    let s = Server::ready().await;
+    let (p, key) = s.project("Game").await;
+    let ana = s.register(&p, "ana@example.com", None).await;
+    for v in 1..=3 {
+        assert_eq!(s.deploy(&p, &key, test_script()).await.1["version"], v);
+    }
+    let path = format!("/projects/{p}/scripts");
+    let active = async || {
+        let v = s.console(Method::GET, &path, Value::Null).await.1;
+        let list = v["versions"].as_array().unwrap().clone();
+        list.iter().find(|v| v["active"] == true).map(|v| v["version"].clone())
+    };
+    assert_eq!(active().await, Some(json!(3)));
+    let put = async |v: Value| s.console(Method::PUT, &path, json!({"version": v})).await.0;
+    assert_eq!(put(json!(1)).await, 204);
+    assert_eq!(active().await, Some(json!(1)));
+    assert_eq!(put(json!(9)).await, 404);
+    assert_eq!(put(json!(null)).await, 204);
+    assert_eq!((active().await, s.rpc(&p, "echo", &ana, json!(1)).await.0), (None, 404));
+    let on = format!("{p}/server/scripts/active");
+    assert_eq!(s.api(Method::PUT, &on, Some(&key), json!({"version": 2})).await.0, 204);
+    assert_eq!(s.rpc(&p, "echo", &ana, json!(1)).await.0, 200);
+    // Logs are read from where one left off.
+    let logs = format!("{p}/server/scripts/logs");
+    let (_, v) = s.api(Method::GET, &logs, Some(&key), Value::Null).await;
+    let last = v["entries"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["message"], "echo 1");
+    let (_, v) =
+        s.api(Method::GET, &format!("{logs}?after={}", last["seq"]), Some(&key), Value::Null).await;
+    assert_eq!(v["entries"], json!([]));
+    assert_eq!(
+        s.console(Method::DELETE, &format!("/projects/{p}"), json!({"name": "Game"})).await.0,
+        204
+    );
+}

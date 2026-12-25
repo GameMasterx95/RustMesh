@@ -2,11 +2,11 @@
 use crate::{
     AppState,
     http::{ApiError, ApiResult, Body, ClientIp, Params, Search, bearer},
-    rooms,
+    rooms, scripts,
 };
 use axum::{
     Extension, Json, Router,
-    extract::{FromRequestParts, Request, State},
+    extract::{DefaultBodyLimit, FromRequestParts, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -20,6 +20,7 @@ use rustmesh_core::{
     projects::{self, Access},
     storage::{self, Caller, Filter, Object, Op, Scope, Written},
 };
+use rustmesh_runtime::MAX_SCRIPT_BYTES;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -41,6 +42,15 @@ pub fn router(state: AppState) -> Router {
         .route("/storage/batch", post(server_batch))
         .route("/rooms", get(rooms::server_list))
         .route("/rooms/{room}", delete(rooms::server_close))
+        .route("/rpc/{name}", post(scripts::server_call))
+        .route(
+            "/scripts",
+            get(scripts::list)
+                .post(scripts::deploy)
+                .layer(DefaultBodyLimit::max(MAX_SCRIPT_BYTES + 1)),
+        )
+        .route("/scripts/active", put(scripts::activate))
+        .route("/scripts/logs", get(scripts::logs))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_key));
     let project = Router::new()
         .route("/auth/register", post(register))
@@ -64,6 +74,7 @@ pub fn router(state: AppState) -> Router {
         .route("/rooms", get(rooms::list).post(rooms::create))
         .route("/rooms/join", post(rooms::join))
         .route("/rooms/socket", get(rooms::socket))
+        .route("/rpc/{name}", post(scripts::call))
         .route("/data/{collection}/{key}", get(get_data))
         .nest("/server", server)
         .route_layer(middleware::from_fn_with_state(state.clone(), project_scope));
@@ -179,9 +190,12 @@ async fn register(
     }
     methods::require(&s.db, &project, methods::EMAIL).await?;
     s.limiter.hit(&format!("register:{project}:{ip}"), REGISTER_PER_IP).await?;
+    let hooks = scripts::Hooks::of(&s, &project, &access).await?;
+    let username = hooks.before_register(methods::EMAIL, Some(&b.email), b.username).await?;
     let player =
-        players::create(&s.db, &project, &b.email, &b.password, b.username.as_deref()).await?;
+        players::create(&s.db, &project, &b.email, &b.password, username.as_deref()).await?;
     let session = players::open_session(&s.db, &s.signer, &project, player.id, true).await?;
+    hooks.after_login(&session.player, methods::EMAIL, true).await;
     Ok((StatusCode::CREATED, Json(session)))
 }
 
@@ -195,6 +209,7 @@ struct Login {
 async fn login(
     State(s): State<AppState>,
     Extension(project): Extension<ProjectId>,
+    Extension(access): Extension<Access>,
     ClientIp(ip): ClientIp,
     Body(b): Body<Login>,
 ) -> ApiResult<Json<Session>> {
@@ -209,6 +224,8 @@ async fn login(
     s.limiter.hit(&format!("login-account:{project}:{account}"), LOGIN_PER_ACCOUNT).await?;
     let session = players::login(&s.db, &s.signer, &project, &b.login, &b.password).await?;
     s.limiter.clear(&pair).await?;
+    let hooks = scripts::Hooks::of(&s, &project, &access).await?;
+    hooks.after_login(&session.player, methods::EMAIL, false).await;
     Ok(Json(session))
 }
 
@@ -242,16 +259,20 @@ async fn enter(
     ip: &str,
     ext: External,
 ) -> ApiResult<(StatusCode, Json<Session>)> {
+    let hooks = scripts::Hooks::of(s, project, access).await?;
+    let method = ext.method;
     let mut may_create = false;
     if access.registration_open {
         // Only spends the registration budget if an account may really be created.
         let known = players::identity_exists(&s.db, project, &ext).await?;
         if !known {
             s.limiter.hit(&format!("register:{project}:{ip}"), REGISTER_PER_IP).await?;
+            hooks.before_register(method, ext.label.as_deref(), None).await?;
         }
         may_create = true;
     }
     let session = players::sign_in_external(&s.db, &s.signer, project, &ext, may_create).await?;
+    hooks.after_login(&session.player, method, session.created).await;
     let status = if session.created { StatusCode::CREATED } else { StatusCode::OK };
     Ok((status, Json(session)))
 }
@@ -483,6 +504,19 @@ async fn get_object(
     Ok(Json(storage::get(&s.db, &project, caller, owner, &collection, &key).await?))
 }
 
+/// A player's changes, once the project's script has had its say.
+async fn save(
+    s: &AppState,
+    project: &ProjectId,
+    access: &Access,
+    player: &Player,
+    ops: Vec<Op>,
+) -> ApiResult<Vec<Written>> {
+    let hooks = scripts::Hooks::of(s, project, access).await?;
+    let ops = hooks.before_save(player, ops).await?;
+    Ok(storage::apply(&s.db, project, Caller::Player(player.id), ops).await?)
+}
+
 #[derive(Deserialize)]
 struct PutObject {
     value: Value,
@@ -493,6 +527,7 @@ struct PutObject {
 async fn put_object(
     State(s): State<AppState>,
     Extension(project): Extension<ProjectId>,
+    Extension(access): Extension<Access>,
     auth: Auth,
     Params((_, collection, key)): Params<(String, String, String)>,
     Body(b): Body<PutObject>,
@@ -506,8 +541,7 @@ async fn put_object(
         write: None,
         if_version: b.if_version,
     };
-    let caller = Caller::Player(auth.player.id);
-    Ok(Json(storage::apply(&s.db, &project, caller, vec![op]).await?.remove(0)))
+    Ok(Json(save(&s, &project, &access, &auth.player, vec![op]).await?.remove(0)))
 }
 
 #[derive(Deserialize)]
@@ -518,12 +552,13 @@ struct VersionQuery {
 async fn delete_object(
     State(s): State<AppState>,
     Extension(project): Extension<ProjectId>,
+    Extension(access): Extension<Access>,
     auth: Auth,
     Params((_, collection, key)): Params<(String, String, String)>,
     Search(q): Search<VersionQuery>,
 ) -> ApiResult<StatusCode> {
     let op = Op::Delete { collection, key, owner: None, if_version: q.if_version };
-    storage::apply(&s.db, &project, Caller::Player(auth.player.id), vec![op]).await?;
+    save(&s, &project, &access, &auth.player, vec![op]).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -535,11 +570,11 @@ pub struct Batch {
 async fn batch(
     State(s): State<AppState>,
     Extension(project): Extension<ProjectId>,
+    Extension(access): Extension<Access>,
     auth: Auth,
     Body(b): Body<Batch>,
 ) -> ApiResult<Json<Value>> {
-    let caller = Caller::Player(auth.player.id);
-    let results = storage::apply(&s.db, &project, caller, b.operations).await?;
+    let results = save(&s, &project, &access, &auth.player, b.operations).await?;
     Ok(Json(json!({ "results": results })))
 }
 

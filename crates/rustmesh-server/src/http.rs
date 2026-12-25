@@ -32,13 +32,15 @@ impl IntoResponse for ApiError {
             Error::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
             Error::Conflict { code, .. } => (StatusCode::CONFLICT, *code),
             Error::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+            Error::Refused { code, .. } => (StatusCode::BAD_REQUEST, code.as_str()),
+            Error::ScriptFailed => (StatusCode::INTERNAL_SERVER_ERROR, "script_error"),
             Error::Database(_) | Error::Cache(_) | Error::Internal(_) => {
                 tracing::error!(error = %self.0, "request failed");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal")
             }
         };
         // Details of internal failures stay in the log.
-        let message = if status.is_server_error() {
+        let message = if status.is_server_error() && code != "script_error" {
             "something went wrong on the server".to_owned()
         } else {
             self.0.to_string()

@@ -13,7 +13,7 @@ use axum::{
     http::StatusCode,
     response::Response,
 };
-use rustmesh_core::{Error, ProjectId, Result, audit, limiter::Limit, players};
+use rustmesh_core::{Error, ProjectId, Result, audit, limiter::Limit, players, projects::Access};
 use rustmesh_realtime::{
     Close, Connection, MAX_MESSAGE, NewRoom, Out, RoomInfo, Rooms, Update, Visitor, Which,
 };
@@ -49,7 +49,8 @@ fn visitor(auth: Auth) -> Visitor {
     Visitor {
         player: p.id,
         session: auth.session,
-        name: p.display_name.or(p.username),
+        name: p.display_name.or(p.username.clone()),
+        username: p.username,
         avatar_url: p.avatar_url,
     }
 }
@@ -68,12 +69,21 @@ fn entry(
 pub async fn create(
     State(s): State<AppState>,
     Extension(project): Extension<ProjectId>,
+    Extension(access): Extension<Access>,
     auth: Auth,
     Body(new): Body<NewRoom>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    let player = auth.player.clone();
     let visitor = visitor(auth);
     s.limiter.hit(&format!("room-create:{project}:{}", visitor.player), CREATE).await?;
-    let room = s.rooms.create(&project, &visitor, new)?;
+    let room = if new.kind.is_some() {
+        let script = s.scripts.get(&project, access.script_version).await?;
+        let script = script.ok_or(Error::NotFound("kind of room"))?;
+        let creator = (&player, &visitor);
+        s.scripts.create_room(&script, &s.rooms, &project, creator, new).await?
+    } else {
+        s.rooms.create(&project, &visitor, new)?
+    };
     Ok((StatusCode::CREATED, entry(&s, &project, room, visitor.player)?))
 }
 
@@ -97,6 +107,16 @@ pub async fn join(
         (None, Some(code)) => Which::Code(code),
         _ => return Err(Error::invalid("invalid_request", "send either room or code").into()),
     };
+    let id = match which {
+        Which::Id(id) => id,
+        Which::Code(code) => s.rooms.id_of(&project, code)?,
+    };
+    // First what the server checks by itself, so that a wrong password never reaches the script.
+    s.rooms.check(&project, id, &visitor, b.password.as_deref())?;
+    if let Some(script) = s.rooms.script_of(&project, Which::Id(id))? {
+        script.admit(&visitor).await?;
+    }
+    let which = Which::Id(id);
     let room = s.rooms.reserve(&project, which, &visitor, b.password.as_deref())?;
     entry(&s, &project, room, visitor.player)
 }

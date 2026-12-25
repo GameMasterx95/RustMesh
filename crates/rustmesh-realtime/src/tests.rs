@@ -3,7 +3,13 @@ use bytes::Bytes;
 use serde_json::json;
 
 fn visitor() -> Visitor {
-    Visitor { player: Uuid::now_v7(), session: Uuid::now_v7(), name: None, avatar_url: None }
+    Visitor {
+        player: Uuid::now_v7(),
+        session: Uuid::now_v7(),
+        name: None,
+        username: None,
+        avatar_url: None,
+    }
 }
 
 struct World {

@@ -8,6 +8,7 @@ pub mod methods;
 pub mod password;
 pub mod players;
 pub mod projects;
+pub mod scripts;
 pub mod storage;
 pub mod tokens;
 

@@ -1,0 +1,18 @@
+[package]
+name = "coin-arena"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# In your own script: rustmesh-sdk = { git = "https://github.com/GameMasterx95/RustMesh" }
+rustmesh-sdk = { path = "../../crates/rustmesh-sdk" }
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

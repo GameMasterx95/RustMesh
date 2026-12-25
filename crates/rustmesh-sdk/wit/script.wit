@@ -1,0 +1,48 @@
+package rustmesh:script@0.1.0;
+
+/// What a script may ask of the server. Structured values travel as JSON text, so that
+/// new fields never break scripts that are already deployed.
+interface host {
+  record failure {
+    code: string,
+    message: string,
+  }
+
+  enum level { debug, info, warn, error }
+
+  log: func(level: level, message: string);
+
+  /// Saved data, with the server's own permissions. `owner` empty means the project's.
+  storage-get: func(owner: option<string>, collection: string, key: string) -> result<option<string>, failure>;
+  storage-list: func(filter: string) -> result<string, failure>;
+  storage-batch: func(operations: string) -> result<string, failure>;
+
+  player-get: func(id: string) -> result<option<string>, failure>;
+
+  /// These act on the room the script is running, and do nothing elsewhere.
+  room-send: func(op: u16, to: u16, data: list<u8>);
+  room-set-state: func(changes: string) -> result<_, failure>;
+  room-update: func(changes: string) -> result<_, failure>;
+  room-kick: func(slot: u16);
+  room-close: func();
+}
+
+world script {
+  use host.{failure};
+  import host;
+
+  /// What the script offers: functions, hooks and kinds of room.
+  export describe: func() -> string;
+
+  export call: func(name: string, caller: string, body: string) -> result<string, failure>;
+  export hook: func(name: string, caller: string, body: string) -> result<string, failure>;
+
+  export room-create: func(room: string) -> result<_, failure>;
+  export room-admit: func(user: string) -> result<_, failure>;
+  export room-join: func(player: string);
+  export room-player: func(player: string);
+  export room-leave: func(slot: u16, reason: string);
+  export room-message: func(slot: u16, op: u16, data: list<u8>);
+  export room-tick: func(seconds: f32);
+  export room-end: func();
+}

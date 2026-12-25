@@ -1,0 +1,15 @@
+[package]
+name = "rustmesh-sdk"
+description = "Write server scripts for RustMesh games"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository = "https://github.com/GameMasterx95/RustMesh"
+
+[dependencies]
+rustmesh-sdk-macros = { path = "../rustmesh-sdk-macros" }
+inventory = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+wit-bindgen = "0.64"

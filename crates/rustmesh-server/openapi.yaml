@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: RustMesh game API
-  version: 0.3.0
+  version: 0.4.0
   license: { name: Apache-2.0, identifier: Apache-2.0 }
   description: |
     What games and game backends call. Guides: https://github.com/GameMasterx95/RustMesh/tree/main/docs
@@ -299,6 +299,17 @@ paths:
       responses:
         "101": { description: Done }
         default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/rpc/{name}:
+    parameters: [{ $ref: '#/components/parameters/project' }, { $ref: '#/components/parameters/function' }]
+    post:
+      operationId: callFunction
+      tags: [Scripts]
+      summary: "Call a function of the project's script as the signed-in player"
+      security: [{ playerSession: [] }]
+      requestBody: { description: Whatever the function expects, content: { application/json: { schema: {} } } }
+      responses:
+        "200": { description: Whatever the function returns, content: { application/json: { schema: {} } } }
+        default: { $ref: '#/components/responses/Error' }
   /v1/{project}/server/players:
     parameters: [{ $ref: '#/components/parameters/project' }]
     get:
@@ -399,6 +410,59 @@ paths:
       responses:
         "204": { description: Done }
         default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/server/rpc/{name}:
+    parameters: [{ $ref: '#/components/parameters/project' }, { $ref: '#/components/parameters/function' }]
+    post:
+      operationId: serverCallFunction
+      tags: [Backend (private key)]
+      summary: "Call a function of the project's script as the backend"
+      security: [{ privateKey: [] }]
+      requestBody: { description: Whatever the function expects, content: { application/json: { schema: {} } } }
+      responses:
+        "200": { description: Whatever the function returns, content: { application/json: { schema: {} } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/server/scripts:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    get:
+      operationId: listScripts
+      tags: [Backend (private key)]
+      summary: "Versions of the script, newest first"
+      security: [{ privateKey: [] }]
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/ScriptList' } } } }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: deployScript
+      tags: [Backend (private key)]
+      summary: "Upload a compiled script and put it to use"
+      security: [{ privateKey: [] }]
+      parameters: [{ name: note, in: query, schema: { type: string, maxLength: 200 } }]
+      requestBody: { required: true, content: { application/wasm: { schema: { type: string, contentMediaType: application/wasm } } } }
+      responses:
+        "201": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/ScriptVersion' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/server/scripts/active:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    put:
+      operationId: activateScript
+      tags: [Backend (private key)]
+      summary: "Put another version to use, or none"
+      security: [{ privateKey: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [version], properties: { version: { type: [integer, "null"] } } } } } }
+      responses:
+        "204": { description: Done }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/server/scripts/logs:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    get:
+      operationId: scriptLogs
+      tags: [Backend (private key)]
+      summary: "The script's log, oldest first"
+      security: [{ privateKey: [] }]
+      parameters: [{ name: after, in: query, description: "`seq` of the last entry you have", schema: { type: integer } }]
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/ScriptLog' } } } }
+        default: { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:
     playerSession: { type: http, scheme: bearer, description: "The access_token of a session" }
@@ -429,6 +493,7 @@ components:
     before: { name: before, in: query, description: "`next` of the previous page", schema: { type: integer } }
     before_player: { name: before, in: query, description: "`next` of the previous page", schema: { type: string, format: uuid } }
     limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+    function: { name: name, in: path, required: true, schema: { type: string } }
     room: { name: room, in: path, required: true, schema: { type: string, format: uuid } }
     all_rooms: { name: all, in: query, description: "Also full rooms and those closed to new players", schema: { type: boolean, default: false } }
     search: { name: search, in: query, description: "Part of an email, name or id", schema: { type: string } }
@@ -612,11 +677,12 @@ components:
       properties: { operations: { type: array, minItems: 1, maxItems: 100, items: { $ref: '#/components/schemas/ServerOperation' } } }
     Room:
       type: object
-      required: [id, code, name, private, has_password, open, players, max_players, metadata, reconnect_seconds, created_at]
+      required: [id, code, name, kind, private, has_password, open, players, max_players, metadata, reconnect_seconds, created_at]
       properties:
         id: { type: string, format: uuid }
         code: { type: string, description: Six characters to share }
         name: { type: [string, "null"] }
+        kind: { type: [string, "null"], description: Set when a script runs the room }
         private: { type: boolean }
         has_password: { type: boolean }
         open: { type: boolean, description: Whether new players may enter }
@@ -660,6 +726,8 @@ components:
         password: { type: [string, "null"] }
         metadata: { type: object, description: "Up to 4 KB, shown in the list" }
         reconnect_seconds: { type: integer, minimum: 0, maximum: 300, default: 30 }
+        kind: { type: [string, "null"], description: "A kind of room of the project's script" }
+        params: { description: Passed to the script as it is }
     JoinRoom:
       type: object
       description: Either room or code
@@ -674,3 +742,44 @@ components:
         room: { $ref: '#/components/schemas/Room' }
         ticket: { type: string, description: Works once within 30 seconds }
         server: { type: [string, "null"], description: "Address of the server that hosts the room; null means this one" }
+    ScriptVersion:
+      type: object
+      required: [version, manifest, bytes, note, created_by, created_at, active]
+      properties:
+        version: { type: integer }
+        bytes: { type: integer }
+        note: { type: [string, "null"] }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+        active: { type: boolean }
+        manifest:
+          type: object
+          required: [functions, hooks, rooms]
+          properties:
+            functions: { type: array, items: { type: string } }
+            hooks: { type: array, items: { type: string } }
+            rooms:
+              type: array
+              items:
+                type: object
+                required: [kind, tick_rate]
+                properties: { kind: { type: string }, tick_rate: { type: integer } }
+    ScriptList:
+      type: object
+      required: [versions]
+      properties: { versions: { type: array, items: { $ref: '#/components/schemas/ScriptVersion' } } }
+    ScriptLog:
+      type: object
+      required: [entries]
+      properties:
+        entries:
+          type: array
+          items:
+            type: object
+            required: [seq, at, level, source, message]
+            properties:
+              seq: { type: integer }
+              at: { type: string, format: date-time }
+              level: { type: string, enum: [debug, info, warn, error] }
+              source: { type: string }
+              message: { type: string }

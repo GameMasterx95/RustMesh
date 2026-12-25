@@ -19,7 +19,8 @@ await mesh.data.get("shop", "sword");        // the project's
 | `write: "owner"` | The player | |
 | `write: "server"` | Only your backend and the console | Always |
 
-Your **backend** means anything using the private key.
+Your **backend** means anything using the private key, and your [server script](scripts.md),
+which is the easiest way.
 
 A game runs on the player's machine, so the player can send whatever they like. Let your
 backend write coins, purchases and prizes:

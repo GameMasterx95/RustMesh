@@ -1,15 +1,18 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "clients/rust/*"]
+# Compiled to WebAssembly, on their own.
+exclude = ["tests/script", "examples/coin-arena"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
 
 [workspace.dependencies]
 rustmesh-core = { path = "crates/rustmesh-core" }
+rustmesh-runtime = { path = "crates/rustmesh-runtime" }
 rustmesh-realtime = { path = "crates/rustmesh-realtime" }
 argon2 = { version = "0.6", features = ["getrandom"] }
 axum = { version = "0.8", features = ["ws"] }
@@ -32,7 +35,7 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 thiserror = "2"
 tokio = { version = "1.55", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std", "alloc"] }
 tower-http = { version = "0.7", features = ["trace", "limit", "compression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -41,6 +44,12 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 [profile.release]
 lto = "thin"
 strip = true
+
+# The compiler of scripts is far too slow without optimisation.
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+[profile.dev.package.regalloc2]
+opt-level = 2
 
 # Password hashing is unusably slow without optimisation, even in tests.
 [profile.dev.package.argon2]

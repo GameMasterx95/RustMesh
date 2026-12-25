@@ -42,6 +42,7 @@ export type Room = {
   id: string;
   code: string;
   name: string | null;
+  kind: string | null;
   private: boolean;
   has_password: boolean;
   open: boolean;
@@ -50,6 +51,22 @@ export type Room = {
   metadata: Record<string, unknown>;
   created_at: string;
   members: { slot: number; id: string; name: string | null; host: boolean; connected: boolean }[];
+};
+export type ScriptVersion = {
+  version: number;
+  manifest: { functions: string[]; hooks: string[]; rooms: { kind: string; tick_rate: number }[] };
+  bytes: number;
+  note: string | null;
+  created_by: string;
+  created_at: string;
+  active: boolean;
+};
+export type LogEntry = {
+  seq: number;
+  at: string;
+  level: "debug" | "info" | "warn" | "error";
+  source: string;
+  message: string;
 };
 export type Sample = {
   t: number;

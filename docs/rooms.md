@@ -29,6 +29,7 @@ const open = await mesh.rooms.list({ where: { map: "ice" } });
 | `password` | | Asked for besides the code |
 | `metadata` | `{}` | Up to 4 KB, shown in the list and searchable |
 | `reconnect_seconds` | 30 | How long a lost player keeps their place, 0 to 300 |
+| `kind`, `params` | | A [room run by your script](scripts.md#rooms-with-rules), and what to tell it |
 
 A room disappears when the last player leaves.
 
@@ -55,8 +56,8 @@ and everyone gets a `host` event. Only the host can:
 - `kick(slot)`: take a player out, who cannot come back to that room.
 
 **The host is a player's device, and it can cheat.** That is fine among friends. Do not hand
-out prizes based on what a host says. Rooms whose rules run on the server come with server
-scripts, the next step in the roadmap.
+out prizes based on what a host says. When that matters, let
+[your script run the room](scripts.md#rooms-with-rules).
 
 ## Losing the connection
 
@@ -67,7 +68,7 @@ The client notices, tries again on its own, and comes back to the same slot:
 | `player` | For the others: `connected` became `false` or `true` |
 | `reconnecting` | For the one who lost it |
 | `reconnected` | Back. `players` and `state` are current |
-| `close` | It is over: `lost`, `kicked`, `room_closed`, `replaced`, `signed_out`, `rate_limited`, `server_restart` or `left` |
+| `close` | It is over: `lost`, `kicked`, `room_closed`, `replaced`, `signed_out`, `rate_limited`, `script_error`, `server_restart` or `left` |
 
 Messages sent while a player was away do not reach them. Keep what matters in the state, or
 send it again on `reconnected`.
@@ -116,7 +117,7 @@ For writing a client in another language.
 | Bytes | To the server | From the server |
 |---|---|---|
 | 0–1 | `op` | `op` |
-| 2–3 | Target: `0` others, `65535` all, or a slot | Slot of the sender |
+| 2–3 | Target: `0` others, `65535` all, or a slot | Slot of the sender, or `0` for the script |
 | 4… | Data | Data |
 
 **Text frames** are JSON:

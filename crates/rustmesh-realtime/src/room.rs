@@ -1,3 +1,4 @@
+use crate::script::{Link, ScriptEvent};
 use crate::{
     Member, RoomDetails, RoomInfo, Update, Visitor, check_metadata, clean_name, json_size,
 };
@@ -44,6 +45,7 @@ pub enum Close {
     Replaced,
     SignedOut,
     Restart,
+    ScriptFailed,
 }
 
 impl Close {
@@ -55,6 +57,7 @@ impl Close {
             Self::Replaced => "replaced",
             Self::SignedOut => "signed_out",
             Self::Restart => "server_restart",
+            Self::ScriptFailed => "script_error",
         }
     }
 }
@@ -66,6 +69,8 @@ pub(crate) struct Seat {
     resume: Vec<u8>,
     connection: Option<(u64, mpsc::Sender<Out>)>,
     away_since: Option<Instant>,
+    /// Whether the script has been told that this player is here.
+    introduced: bool,
 }
 
 pub(crate) struct State {
@@ -83,11 +88,13 @@ pub(crate) struct State {
     pub host: Option<u16>,
     pub last_slot: u16,
     pub closed: bool,
+    pub script: Option<Link>,
 }
 
 pub struct Room {
     pub(crate) id: Uuid,
     pub(crate) code: String,
+    pub(crate) kind: Option<String>,
     pub(crate) reconnect: Duration,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) state: Mutex<State>,
@@ -143,8 +150,15 @@ impl State {
 
     /// Tells everyone how a player is now: new, away or back.
     fn announce(&mut self, slot: u16) {
-        if let Some(m) = self.members.iter().find(|m| m.slot == slot) {
-            let out = text(&json!({ "type": "player", "player": self.member(m) }));
+        if let Some(i) = self.members.iter().position(|m| m.slot == slot) {
+            let member = self.member(&self.members[i]);
+            let new = !std::mem::replace(&mut self.members[i].introduced, true);
+            self.notify(if new {
+                ScriptEvent::Join(member.clone())
+            } else {
+                ScriptEvent::Player(member.clone())
+            });
+            let out = text(&json!({ "type": "player", "player": member }));
             self.send(out, |s| s != slot);
         }
     }
@@ -159,6 +173,7 @@ impl State {
             text(&json!({ "type": "player_left", "slot": slot, "reason": why.reason() })),
             |_| true,
         );
+        self.notify(ScriptEvent::Leave { slot, reason: why.reason() });
         if self.host == Some(slot) {
             // The one who has been here longest, if possible someone connected.
             let next = self.members.iter().find(|m| m.connection.is_some());
@@ -168,8 +183,47 @@ impl State {
             }
         }
         if self.members.is_empty() && self.held.is_empty() {
-            self.closed = true;
+            self.finish();
         }
+    }
+
+    fn notify(&self, event: ScriptEvent) {
+        if let Some(script) = &self.script {
+            script.tell(event);
+        }
+    }
+
+    /// Marks the room as over and lets its script finish.
+    fn finish(&mut self) {
+        self.closed = true;
+        if let Some(script) = self.script.take() {
+            script.tell(ScriptEvent::End);
+        }
+    }
+
+    fn admits(&self, visitor: &Visitor, password: Option<&str>) -> Result<()> {
+        if self.closed {
+            return Err(Error::NotFound("room"));
+        }
+        if self.banned.contains(&visitor.player) {
+            return Err(Error::forbidden("kicked", "you were removed from this room"));
+        }
+        let inside = self.members.iter().any(|m| m.visitor.player == visitor.player);
+        if !inside {
+            if let Some(expected) = &self.password
+                && password.map(ids::hash_secret).as_ref() != Some(expected)
+            {
+                return Err(Error::forbidden("wrong_room_password", "wrong room password"));
+            }
+            if !self.open {
+                return Err(Error::forbidden("room_not_open", "the room admits no more players"));
+            }
+            let others = self.held.keys().filter(|p| **p != visitor.player).count();
+            if self.members.len() + others >= self.max_players.into() {
+                return Err(Error::Conflict { code: "room_full", message: "the room is full" });
+            }
+        }
+        Ok(())
     }
 
     fn free_slot(&mut self) -> u16 {
@@ -193,6 +247,7 @@ impl Room {
             id: self.id,
             code: self.code.clone(),
             name: s.name.clone(),
+            kind: self.kind.clone(),
             private: s.private,
             has_password: s.password.is_some(),
             open: s.open,
@@ -202,6 +257,10 @@ impl Room {
             reconnect_seconds: self.reconnect.as_secs(),
             created_at: self.created_at,
         }
+    }
+
+    pub(crate) fn is_scripted(&self) -> bool {
+        self.lock().script.is_some()
     }
 
     pub(crate) fn info(&self) -> RoomInfo {
@@ -234,29 +293,13 @@ impl Room {
         until: Instant,
     ) -> Result<()> {
         let mut s = self.lock();
-        if s.closed {
-            return Err(Error::NotFound("room"));
-        }
-        if s.banned.contains(&visitor.player) {
-            return Err(Error::forbidden("kicked", "you were removed from this room"));
-        }
-        let inside = s.members.iter().any(|m| m.visitor.player == visitor.player);
-        if !inside {
-            if let Some(expected) = &s.password
-                && password.map(ids::hash_secret).as_ref() != Some(expected)
-            {
-                return Err(Error::forbidden("wrong_room_password", "wrong room password"));
-            }
-            if !s.open {
-                return Err(Error::forbidden("room_not_open", "the room admits no more players"));
-            }
-            let others = s.held.keys().filter(|p| **p != visitor.player).count();
-            if s.members.len() + others >= s.max_players.into() {
-                return Err(Error::Conflict { code: "room_full", message: "the room is full" });
-            }
-        }
+        s.admits(visitor, password)?;
         s.held.insert(visitor.player, (visitor.clone(), until));
         Ok(())
+    }
+
+    pub(crate) fn check(&self, visitor: &Visitor, password: Option<&str>) -> Result<()> {
+        self.lock().admits(visitor, password)
     }
 
     pub(crate) fn enter(self: &Arc<Self>, player: Uuid) -> Result<Connection> {
@@ -285,8 +328,11 @@ impl Room {
                     resume: Vec::new(),
                     connection: None,
                     away_since: None,
+                    introduced: false,
                 });
-                s.host.get_or_insert(slot);
+                if s.script.is_none() {
+                    s.host.get_or_insert(slot);
+                }
                 slot
             }
         };
@@ -329,13 +375,75 @@ impl Room {
 
     pub(crate) fn close(&self, why: Close) {
         let mut s = self.lock();
-        s.closed = true;
         s.held.clear();
-        for m in s.members.drain(..) {
+        for m in std::mem::take(&mut s.members) {
             if let Some((_, tx)) = m.connection {
                 let _ = tx.try_send(Out::Close(why));
             }
+            s.notify(ScriptEvent::Leave { slot: m.slot, reason: why.reason() });
         }
+        s.finish();
+    }
+
+    pub(crate) fn update(&self, s: &mut State, u: Update) -> Result<()> {
+        let name = u.name.as_deref().map(|n| clean_name(Some(n))).transpose()?;
+        if let Some(m) = &u.metadata {
+            check_metadata(m)?;
+        }
+        if let Some(changes) = u.state {
+            let mut merged = s.shared.clone();
+            for (k, v) in &changes {
+                if v.is_null() {
+                    merged.remove(k);
+                } else {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            if json_size(&merged) > crate::MAX_STATE {
+                return Err(Error::invalid("state_too_large", "the state can be up to 64 KB"));
+            }
+            s.shared = merged;
+            s.send(text(&json!({ "type": "state", "changes": changes })), |_| true);
+        }
+        let changed = name.is_some() || u.open.is_some() || u.metadata.is_some();
+        if let Some(name) = name {
+            s.name = name;
+        }
+        s.open = u.open.unwrap_or(s.open);
+        if let Some(m) = u.metadata {
+            s.metadata = m;
+        }
+        if changed {
+            let out = text(&json!({ "type": "room", "room": self.describe(s) }));
+            s.send(out, |_| true);
+        }
+        Ok(())
+    }
+
+    /// A frame from the script. Slot 0 is never a player.
+    pub(crate) fn script_send(&self, op: u16, to: u16, data: &[u8]) {
+        let mut out = BytesMut::with_capacity(4 + data.len());
+        out.put_u16_le(op);
+        out.put_u16_le(0);
+        out.put_slice(data);
+        self.lock().send(Out::Binary(out.freeze()), |slot| to == EVERYONE || slot == to);
+    }
+
+    pub(crate) fn script_update(&self, u: Update) -> Result<()> {
+        self.update(&mut self.lock(), u)
+    }
+
+    pub(crate) fn kick_slot(&self, slot: u16) {
+        let s = self.lock();
+        let player = s.members.iter().find(|m| m.slot == slot).map(|m| m.visitor.player);
+        drop(s);
+        if let Some(player) = player {
+            let _ = self.kick(player);
+        }
+    }
+
+    pub(crate) fn script_link(&self) -> Option<Link> {
+        self.lock().script.clone()
     }
 
     pub(crate) fn kick(&self, player: Uuid) -> Result<()> {
@@ -376,7 +484,9 @@ impl Room {
         for slot in lost {
             s.remove(slot, Close::Left);
         }
-        s.closed |= s.members.is_empty() && s.held.is_empty();
+        if s.members.is_empty() && s.held.is_empty() {
+            s.finish();
+        }
         s.closed
     }
 }
@@ -407,6 +517,13 @@ impl Connection {
         let Some((head, payload)) = frame.split_first_chunk::<4>() else {
             return Err(Error::invalid("invalid_message", "messages start with 4 bytes"));
         };
+        if let Some(s) = self.current()
+            && let Some(script) = &s.script
+        {
+            // The script decides what the others get to know, so the target means nothing.
+            script.message(self.slot, u16::from_le_bytes([head[0], head[1]]), payload);
+            return Ok(());
+        }
         let target = u16::from_le_bytes([head[2], head[3]]);
         let mut out = BytesMut::with_capacity(frame.len());
         out.put_slice(&head[..2]);
@@ -434,39 +551,8 @@ impl Connection {
     }
 
     pub fn update(&self, u: Update) -> Result<()> {
-        let name = u.name.as_deref().map(|n| clean_name(Some(n))).transpose()?;
-        if let Some(m) = &u.metadata {
-            check_metadata(m)?;
-        }
         let Some(mut s) = self.as_host()? else { return Ok(()) };
-        if let Some(changes) = u.state {
-            let mut merged = s.shared.clone();
-            for (k, v) in &changes {
-                if v.is_null() {
-                    merged.remove(k);
-                } else {
-                    merged.insert(k.clone(), v.clone());
-                }
-            }
-            if json_size(&merged) > crate::MAX_STATE {
-                return Err(Error::invalid("state_too_large", "the state can be up to 64 KB"));
-            }
-            s.shared = merged;
-            s.send(text(&json!({ "type": "state", "changes": changes })), |_| true);
-        }
-        let changed = name.is_some() || u.open.is_some() || u.metadata.is_some();
-        if let Some(name) = name {
-            s.name = name;
-        }
-        s.open = u.open.unwrap_or(s.open);
-        if let Some(m) = u.metadata {
-            s.metadata = m;
-        }
-        if changed {
-            let out = text(&json!({ "type": "room", "room": self.room.describe(&s) }));
-            s.send(out, |_| true);
-        }
-        Ok(())
+        self.room.update(&mut s, u)
     }
 
     pub fn kick(&self, slot: u16) -> Result<()> {

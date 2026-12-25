@@ -22,6 +22,8 @@ pub struct RoomInfo {
     /// Six characters to share with friends.
     pub code: String,
     pub name: Option<String>,
+    /// Set when the project's script runs the room. Then nobody is the host.
+    pub kind: Option<String>,
     pub private: bool,
     pub has_password: bool,
     /// Whether new players may enter.
@@ -45,6 +47,10 @@ pub struct NewRoom {
     pub metadata: Value,
     /// How long a lost player keeps their place, up to 300.
     pub reconnect_seconds: u16,
+    /// A kind of room of the project's script, whose rules run on the server.
+    pub kind: Option<String>,
+    /// For the script that runs the room.
+    pub params: Value,
 }
 
 impl Default for NewRoom {
@@ -56,6 +62,8 @@ impl Default for NewRoom {
             password: None,
             metadata: json!({}),
             reconnect_seconds: 30,
+            kind: None,
+            params: Value::Null,
         }
     }
 }
@@ -93,6 +101,7 @@ pub struct Update {
 
 #[derive(Debug, Clone)]
 pub enum Event {
+    /// `from` is a slot, or 0 for the script that runs the room.
     Message {
         from: u16,
         op: u16,

@@ -1,6 +1,6 @@
 # Contributing
 
-You need Linux, Docker, stable Rust, Node 24 and pnpm. Everything is built and tested on
+You need Linux, Docker, stable Rust with `rustup target add wasm32-wasip2`, Node 24 and pnpm. Everything is built and tested on
 your machine; there is no hosted CI.
 
 ```bash
@@ -28,6 +28,10 @@ reload.
 |---|---|
 | `crates/rustmesh-core` | Projects, players, sessions and limits. No HTTP |
 | `crates/rustmesh-realtime` | Rooms, in memory and without sockets |
+| `crates/rustmesh-runtime` | The sandbox that runs scripts |
+| `crates/rustmesh-sdk`, `-sdk-macros` | What scripts are written with. `wit/script.wit` is the border between both |
+| `crates/rustmesh-cli` | `rmesh` |
+| `tests/script` | A script that tries everything, also what it must not be able to do |
 | `crates/rustmesh-server` | The `rustmesh` program: game API, console API, startup |
 | `clients/js`, `clients/rust` | Clients that games use |
 | `examples` | Small programs that show how to use them |

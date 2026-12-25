@@ -1,0 +1,4 @@
+# Where `rmesh deploy` sends this script. The private key is not here: it goes in the
+# RUSTMESH_KEY variable or in a file called .rustmesh-key, which Git ignores.
+url = "http://localhost:7400"
+project = "prj_"

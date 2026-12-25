@@ -43,6 +43,15 @@ never be there. RustMesh stores only a hash of it and cannot show it again.
 - Joins are limited per player, which stops the guessing of codes and passwords.
 - The host is a player's device. Do not trust it with [anything of value](rooms.md#the-host).
 
+## Scripts
+
+- They run in a WebAssembly sandbox with no files, network or environment, and reach the data
+  of their own project only.
+- Memory and time are limited, and they use threads of their own: one that hangs or crashes
+  does not stop other scripts, projects or the server.
+- What goes wrong is written in the project's log. Players only see `script_error`.
+- Whoever has the private key can deploy code that runs on your server, inside those limits.
+
 ## Server
 
 - The console has its own port, so you can keep it off the internet.

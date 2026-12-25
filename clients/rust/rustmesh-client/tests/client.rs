@@ -201,3 +201,24 @@ async fn rooms_talk_and_reconnect() {
     assert!(matches!(e, Event::Closed(why) if why == "signed_out"));
     assert!(l.next().await.is_none());
 }
+
+#[tokio::test]
+async fn scripts_answer_and_run_rooms() {
+    let (url, project, state) = server().await;
+    let id = rustmesh_core::ProjectId::parse(&project).unwrap();
+    let path = "../../../tests/script/target/wasm32-wasip2/release/test_script.wasm";
+    let wasm = std::fs::read(path).expect("build tests/script first");
+    state.scripts.deploy(&id, wasm, None, "test").await.unwrap();
+    let mesh = RustMesh::new(&url, &project).unwrap();
+    mesh.register("ana@example.com", PASS, Some("ana")).await.unwrap();
+    assert_eq!(mesh.rpc::<u32>("buy", &json!({"price": 30})).await.unwrap(), 70);
+    let e = mesh.rpc::<u32>("buy", &json!({"price": 500})).await.unwrap_err();
+    assert_eq!(e.code(), Some("not_enough_coins"));
+
+    let new =
+        NewRoom { kind: Some("arena".into()), params: json!({"level": 2}), ..Default::default() };
+    let mut room = mesh.create_room(&new).await.unwrap();
+    assert_eq!((room.info().kind.as_deref(), room.is_host()), (Some("arena"), false));
+    let e = until(&mut room, |e| matches!(e, Event::Message { .. })).await;
+    assert!(matches!(e, Event::Message { from: 0, op: 1, .. }));
+}

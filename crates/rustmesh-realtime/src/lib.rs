@@ -4,6 +4,7 @@
 //! Locks: a room's lock is never held while taking the list's, so they cannot deadlock.
 //! Nothing here waits, so ordinary mutexes are enough.
 mod room;
+mod script;
 
 use chrono::{DateTime, Utc};
 use room::{Room, State};
@@ -15,9 +16,11 @@ use std::{
     sync::{Arc, Mutex, RwLock, RwLockReadGuard},
     time::{Duration, Instant},
 };
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub use room::{Close, Connection, Out};
+pub use script::{ScriptEvent, ScriptRoom};
 
 pub const MAX_PLAYERS: u16 = 100;
 /// Largest payload of one message between players.
@@ -33,7 +36,9 @@ pub struct Visitor {
     pub player: Uuid,
     /// The player's session: closing it also takes them out of the room.
     pub session: Uuid,
+    /// The name shown to others.
     pub name: Option<String>,
+    pub username: Option<String>,
     pub avatar_url: Option<String>,
 }
 
@@ -49,6 +54,10 @@ pub struct NewRoom {
     pub metadata: Map<String, Value>,
     /// How long a lost player keeps their place.
     pub reconnect_seconds: u16,
+    /// A kind of room defined by the project's script, whose rules then run on the server.
+    pub kind: Option<String>,
+    /// Passed to the script as it is.
+    pub params: Value,
 }
 
 impl Default for NewRoom {
@@ -60,6 +69,8 @@ impl Default for NewRoom {
             password: None,
             metadata: Map::new(),
             reconnect_seconds: 30,
+            kind: None,
+            params: Value::Null,
         }
     }
 }
@@ -81,6 +92,8 @@ pub struct RoomInfo {
     pub id: Uuid,
     pub code: String,
     pub name: Option<String>,
+    /// Set when a script runs the room.
+    pub kind: Option<String>,
     pub private: bool,
     pub has_password: bool,
     pub open: bool,
@@ -204,6 +217,34 @@ impl Rooms {
 
     /// Creates a room and holds a seat in it for its creator, who will be the host.
     pub fn create(&self, project: &ProjectId, creator: &Visitor, new: NewRoom) -> Result<RoomInfo> {
+        Ok(self.add(project, creator, new, None)?.info())
+    }
+
+    /// Creates a room without a host: `events` go to the script that runs it.
+    pub fn create_scripted(
+        &self,
+        project: &ProjectId,
+        creator: &Visitor,
+        new: NewRoom,
+        events: mpsc::UnboundedSender<ScriptEvent>,
+    ) -> Result<(RoomInfo, ScriptRoom)> {
+        let room = self.add(project, creator, new, Some(script::Link::new(events)))?;
+        Ok((room.info(), ScriptRoom(room)))
+    }
+
+    /// The script of a room, to ask it about newcomers.
+    pub fn script_of(&self, project: &ProjectId, which: Which<'_>) -> Result<Option<ScriptRoom>> {
+        let room = self.find(project, which)?;
+        Ok(room.is_scripted().then(|| ScriptRoom(room)))
+    }
+
+    fn add(
+        &self,
+        project: &ProjectId,
+        creator: &Visitor,
+        new: NewRoom,
+        script: Option<script::Link>,
+    ) -> Result<Arc<Room>> {
         if !(1..=MAX_PLAYERS).contains(&new.max_players) {
             return Err(Error::invalid("invalid_max_players", "a room has 1 to 100 players"));
         }
@@ -235,19 +276,35 @@ impl Rooms {
             host: None,
             last_slot: 0,
             closed: false,
+            script,
         };
         state.held.insert(creator.player, (creator.clone(), Instant::now() + SEAT_HOLD));
         let room = Arc::new(Room {
             id,
             code: code.clone(),
+            kind: new.kind,
             reconnect: Duration::from_secs(new.reconnect_seconds.into()),
             created_at: Utc::now(),
             state: Mutex::new(state),
         });
-        let info = room.info();
         index.codes.insert((project.clone(), code), id);
-        index.rooms.insert((project.clone(), id), room);
-        Ok(info)
+        index.rooms.insert((project.clone(), id), room.clone());
+        Ok(room)
+    }
+
+    pub fn id_of(&self, project: &ProjectId, code: &str) -> Result<Uuid> {
+        Ok(self.find(project, Which::Code(code))?.id)
+    }
+
+    /// Whether the visitor could enter now, without holding a seat.
+    pub fn check(
+        &self,
+        project: &ProjectId,
+        room: Uuid,
+        visitor: &Visitor,
+        password: Option<&str>,
+    ) -> Result<()> {
+        self.find(project, Which::Id(room))?.check(visitor, password)
     }
 
     /// Checks that the visitor may enter and holds a seat for them.
