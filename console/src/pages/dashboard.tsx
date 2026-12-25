@@ -146,6 +146,11 @@ export function DashboardPage({ me }: { me: Me }) {
                   <Row name={t("dashboard.cache")} value={cache.ok ? t("dashboard.databaseHint", { ms: number(cache.ms, 1) }) : t("dashboard.cacheDown")} />
                   <Row name={t("dashboard.objects")} value={totals.data ? number(totals.data.objects) : "–"} />
                   <Row name={t("dashboard.active")} value={totals.data ? number(totals.data.active_players) : "–"} />
+                  <Row
+                    name={t("dashboard.congestion")}
+                    value={machine.congestion_control.toUpperCase() || "–"}
+                    hint={machine.congestion_control === "bbr" ? t("dashboard.congestionBbr") : undefined}
+                  />
                   <Row name={t("dashboard.version")} value={me.version} />
                 </dl>
               </section>

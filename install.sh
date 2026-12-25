@@ -31,7 +31,21 @@ EOF
 fi
 
 echo "Building and starting RustMesh. The first time takes a few minutes."
-docker compose up -d --build --wait
+docker compose build
+
+# BBR copes better than the default with distant players and lossy connections. The kernel
+# is the host's, so a throwaway container finds out whether it has it.
+if ! grep -q '^RUSTMESH_TCP_CONGESTION=' .env; then
+  congestion=cubic
+  if docker run --rm --sysctl net.ipv4.tcp_congestion_control=bbr --entrypoint true \
+    rustmesh:local >/dev/null 2>&1; then
+    congestion=bbr
+  fi
+  # The file may have been edited without a final line break.
+  printf '\nRUSTMESH_TCP_CONGESTION=%s\n' "$congestion" >>.env
+fi
+
+docker compose up -d --wait
 
 echo
 echo "RustMesh is running."

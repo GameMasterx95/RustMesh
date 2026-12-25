@@ -11,6 +11,7 @@ Settings go in `.env`, next to `compose.yml`. After a change, run `docker compos
 | `RUSTMESH_PUBLIC_URL` | | Address shown to you in the console for your games |
 | `RUSTMESH_API_BIND`, `RUSTMESH_API_PORT` | `0.0.0.0`, `7400` | Where games connect |
 | `RUSTMESH_CONSOLE_BIND`, `RUSTMESH_CONSOLE_PORT` | `127.0.0.1`, `7401` | Where you connect |
+| `RUSTMESH_TCP_CONGESTION` | `cubic` | `bbr` where the kernel has it; see [BBR](#bbr) |
 | `RUSTMESH_TRUST_PROXY` | `false` | Read client addresses from `X-Forwarded-For` |
 
 ## HTTPS
@@ -42,6 +43,26 @@ RUSTMESH_PUBLIC_URL=https://api.example.com
 
 `RUSTMESH_TRUST_PROXY=true` without a proxy lets anyone fake their address and avoid the
 limits on password guessing.
+
+## BBR
+
+BBR is Google's way of pacing what a server sends. It can help players who are far away or on
+connections that lose packets, and mostly with larger transfers; it does not lower the ping
+itself. `./install.sh` turns it on when your kernel has it, for RustMesh only, without touching
+the rest of the machine. The dashboard shows which one is in use.
+
+If you installed without the script, add `RUSTMESH_TCP_CONGESTION=bbr` to `.env` and run
+`docker compose up -d`. If the container then refuses to start, your kernel lacks BBR: go back
+to `cubic`.
+
+Behind a reverse proxy, the proxy is what talks to players, so BBR has to be on there. For a
+proxy installed on the machine itself, turn it on for the whole system:
+
+```bash
+echo tcp_bbr | sudo tee /etc/modules-load.d/bbr.conf
+echo net.ipv4.tcp_congestion_control=bbr | sudo tee /etc/sysctl.d/99-bbr.conf
+sudo modprobe tcp_bbr && sudo sysctl --system
+```
 
 ## Reaching the console privately
 

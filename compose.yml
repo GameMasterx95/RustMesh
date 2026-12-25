@@ -21,6 +21,10 @@ services:
       # Local only by default: the initial password is public knowledge.
       - "${RUSTMESH_CONSOLE_BIND:-127.0.0.1}:${RUSTMESH_CONSOLE_PORT:-7401}:7401"
     volumes: [data:/data]
+    # Applies to this container only. A name the kernel does not know stops it from starting,
+    # so install.sh tries bbr before choosing it.
+    sysctls:
+      net.ipv4.tcp_congestion_control: ${RUSTMESH_TCP_CONGESTION:-cubic}
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

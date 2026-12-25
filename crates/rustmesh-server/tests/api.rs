@@ -1233,6 +1233,7 @@ async fn the_dashboard_has_live_figures() {
     assert!(number(&sample["memory"]) > number(&sample["memory_self"]));
     assert!(number(&sample["memory_self"]) > 1e6 && number(&v["machine"]["disk_total"]) > 1e9);
     assert_eq!((&v["database"]["ok"], &v["cache"]["ok"]), (&json!(true), &json!(true)));
+    assert!(!text(&v["machine"]["congestion_control"]).is_empty());
     let (_, v) = s.console(Method::GET, "/totals", Value::Null).await;
     assert_eq!((&v["projects"], &v["players"]), (&json!(1), &json!(0)));
     s.cookie.clear();

@@ -65,7 +65,7 @@ export type Sample = {
 };
 type Service = { ok: boolean; ms: number };
 export type Dashboard = {
-  machine: { cores: number; memory_total: number; disk_total: number; disk_used: number; uptime_seconds: number };
+  machine: { cores: number; memory_total: number; disk_total: number; disk_used: number; uptime_seconds: number; congestion_control: string };
   samples: Sample[];
   database: Service;
   cache: Service;

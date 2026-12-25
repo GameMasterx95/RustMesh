@@ -42,6 +42,8 @@ pub struct Machine {
     pub disk_total: u64,
     pub disk_used: u64,
     pub uptime_seconds: u64,
+    /// How TCP paces what it sends: `cubic`, `bbr`…
+    pub congestion_control: String,
 }
 
 pub struct Metrics {
@@ -181,6 +183,7 @@ impl Metrics {
             disk_total,
             disk_used,
             uptime_seconds: self.started.elapsed().as_secs(),
+            congestion_control: read("/proc/sys/net/ipv4/tcp_congestion_control").trim().into(),
         }
     }
 }

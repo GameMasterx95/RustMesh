@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- The installer turns on BBR for RustMesh when the kernel has it, and the dashboard shows it.
+
 ## 0.3.0
 
 - Real-time rooms: public or private, with code, password, host, shared state, messages in
