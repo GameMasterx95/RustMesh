@@ -1,0 +1,7 @@
+/target
+node_modules/
+/console/dist/
+.env
+*.log
+.DS_Store
+.git

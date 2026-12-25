@@ -1,0 +1,91 @@
+# Running RustMesh
+
+## Configuration
+
+Settings go in `.env`, next to `compose.yml`. After a change, run `docker compose up -d`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RUSTMESH_ADMIN_USER`, `RUSTMESH_ADMIN_PASSWORD` | `admin`, `rustmesh` | First administrator. Ignored once it exists |
+| `POSTGRES_PASSWORD` | `rustmesh` | Set it before the first start |
+| `RUSTMESH_PUBLIC_URL` | | Address shown to you in the console for your games |
+| `RUSTMESH_API_BIND`, `RUSTMESH_API_PORT` | `0.0.0.0`, `7400` | Where games connect |
+| `RUSTMESH_CONSOLE_BIND`, `RUSTMESH_CONSOLE_PORT` | `127.0.0.1`, `7401` | Where you connect |
+| `RUSTMESH_TRUST_PROXY` | `false` | Read client addresses from `X-Forwarded-For` |
+
+## HTTPS
+
+Do not send passwords over the internet without HTTPS. Put a reverse proxy in front. With
+[Caddy](https://caddyserver.com) on the same machine, this is the whole configuration, and
+certificates are automatic:
+
+```
+api.example.com {
+    reverse_proxy 127.0.0.1:7400
+}
+console.example.com {
+    reverse_proxy 127.0.0.1:7401
+}
+```
+
+Then set these, so that nobody can go around the proxy:
+
+```
+RUSTMESH_API_BIND=127.0.0.1
+RUSTMESH_CONSOLE_BIND=127.0.0.1
+RUSTMESH_TRUST_PROXY=true
+RUSTMESH_PUBLIC_URL=https://api.example.com
+```
+
+`RUSTMESH_TRUST_PROXY=true` without a proxy lets anyone fake their address and avoid the
+limits on password guessing.
+
+## Reaching the console privately
+
+If you leave the console on `127.0.0.1`, open it from your computer through SSH and visit
+<http://localhost:7401>:
+
+```bash
+ssh -L 7401:localhost:7401 you@your-server
+```
+
+## Forgotten console password
+
+```bash
+docker compose exec rustmesh rustmesh reset-admin
+```
+
+It prints a new password and closes every console session.
+
+## Backups
+
+Projects and players live in PostgreSQL:
+
+```bash
+docker compose exec -T postgres pg_dump -U rustmesh -Fc rustmesh > rustmesh.dump
+```
+
+To restore into a new install:
+
+```bash
+docker compose stop rustmesh
+docker compose exec -T postgres pg_restore -U rustmesh -d rustmesh --clean --if-exists < rustmesh.dump
+docker compose start rustmesh
+```
+
+Keep a copy of `.env` too. The `data` volume holds the key that signs sessions. If it is
+lost, access tokens stop working and games get new ones with their refresh token.
+
+## Updating
+
+Make a backup, then:
+
+```bash
+git pull
+./install.sh
+```
+
+## Health
+
+`GET http://localhost:7400/health` returns `200` when the server and both databases work,
+and `503` otherwise.

@@ -1,0 +1,97 @@
+use crate::{Error, ProjectId, Result, ids};
+use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use serde::{Deserialize, Serialize};
+use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
+use uuid::Uuid;
+
+pub const ACCESS_TTL_SECS: i64 = 15 * 60;
+const ISSUER: &str = "rustmesh";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Claims {
+    pub iss: String,
+    /// The project: a token of one project is never valid in another.
+    pub aud: String,
+    pub sub: Uuid,
+    pub sid: Uuid,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+/// Signs player access tokens with Ed25519, so other servers can verify them with
+/// the public half only.
+pub struct Signer {
+    encoding: EncodingKey,
+    decoding: DecodingKey,
+}
+
+impl Signer {
+    pub fn from_seed(seed: [u8; 32]) -> Result<Self> {
+        let key = SigningKey::from_bytes(&seed);
+        let der = key.to_pkcs8_der().map_err(Error::internal)?;
+        Ok(Self {
+            encoding: EncodingKey::from_ed_der(der.as_bytes()),
+            decoding: DecodingKey::from_ed_der(key.verifying_key().as_bytes()),
+        })
+    }
+
+    /// Reads the key file, creating it (mode 0600) on the first start.
+    pub fn load_or_create(path: &Path) -> Result<Self> {
+        let at = |e: std::io::Error| Error::Internal(format!("{}: {e}", path.display()));
+        match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+            Ok(mut f) => {
+                f.write_all(&ids::random_bytes::<32>()).map_err(at)?;
+                f.sync_all().map_err(at)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(at(e)),
+        }
+        let seed = fs::read(path).map_err(at)?;
+        let seed = seed
+            .try_into()
+            .map_err(|_| Error::Internal(format!("{}: not a 32-byte key", path.display())))?;
+        Self::from_seed(seed)
+    }
+
+    pub fn issue(&self, project: &ProjectId, player: Uuid, session: Uuid) -> Result<String> {
+        let now = chrono::Utc::now().timestamp();
+        let claims = Claims {
+            iss: ISSUER.into(),
+            aud: project.to_string(),
+            sub: player,
+            sid: session,
+            iat: now,
+            exp: now + ACCESS_TTL_SECS,
+        };
+        jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), &claims, &self.encoding)
+            .map_err(Error::internal)
+    }
+
+    pub fn verify(&self, project: &ProjectId, token: &str) -> Result<Claims> {
+        let mut v = Validation::new(Algorithm::EdDSA);
+        v.set_audience(&[project.as_str()]);
+        v.set_issuer(&[ISSUER]);
+        v.set_required_spec_claims(&["exp", "aud", "iss", "sub"]);
+        v.leeway = 5;
+        jsonwebtoken::decode::<Claims>(token, &self.decoding, &v)
+            .map(|d| d.claims)
+            .map_err(|_| Error::unauthorized("invalid_token", "the session is invalid or expired"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_are_bound_to_their_project_and_key() {
+        let signer = Signer::from_seed([7; 32]).unwrap();
+        let (a, b) = (ProjectId::generate(), ProjectId::generate());
+        let player = Uuid::now_v7();
+        let token = signer.issue(&a, player, Uuid::now_v7()).unwrap();
+        assert_eq!(signer.verify(&a, &token).unwrap().sub, player);
+        assert!(signer.verify(&b, &token).is_err());
+        assert!(Signer::from_seed([8; 32]).unwrap().verify(&a, &token).is_err());
+    }
+}

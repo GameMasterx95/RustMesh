@@ -1,0 +1,15 @@
+# Throwaway databases for the test suite. Everything lives in memory.
+name: rustmesh-test
+services:
+  postgres:
+    image: postgres:18-alpine
+    command: postgres -c fsync=off -c max_connections=500
+    environment: { POSTGRES_PASSWORD: test }
+    tmpfs: /var/lib/postgresql
+    ports: ["127.0.0.1:55432:5432"]
+    healthcheck: { test: pg_isready -U postgres -h 127.0.0.1, interval: 1s, retries: 60 }
+  valkey:
+    image: valkey/valkey:9-alpine
+    command: valkey-server --save ""
+    ports: ["127.0.0.1:56379:6379"]
+    healthcheck: { test: valkey-cli ping, interval: 1s, retries: 60 }

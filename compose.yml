@@ -1,0 +1,54 @@
+# docker compose up -d      Every setting is optional; see .env.example.
+name: rustmesh
+
+services:
+  rustmesh:
+    build: .
+    image: rustmesh:local
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      valkey: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://rustmesh:${POSTGRES_PASSWORD:-rustmesh}@postgres/rustmesh
+      VALKEY_URL: redis://valkey:6379
+      RUSTMESH_ADMIN_USER: ${RUSTMESH_ADMIN_USER:-}
+      RUSTMESH_ADMIN_PASSWORD: ${RUSTMESH_ADMIN_PASSWORD:-}
+      RUSTMESH_PUBLIC_URL: ${RUSTMESH_PUBLIC_URL:-}
+      RUSTMESH_TRUST_PROXY: ${RUSTMESH_TRUST_PROXY:-false}
+    ports:
+      - "${RUSTMESH_API_BIND:-0.0.0.0}:${RUSTMESH_API_PORT:-7400}:7400"
+      # Local only by default: the initial password is public knowledge.
+      - "${RUSTMESH_CONSOLE_BIND:-127.0.0.1}:${RUSTMESH_CONSOLE_PORT:-7401}:7401"
+    volumes: [data:/data]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [public, private]
+
+  # Neither database publishes a port or can reach the internet.
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: rustmesh
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rustmesh}
+    volumes: [postgres:/var/lib/postgresql]
+    healthcheck: { test: pg_isready -U rustmesh -h 127.0.0.1, interval: 2s, retries: 30 }
+    networks: [private]
+
+  valkey:
+    image: valkey/valkey:9-alpine
+    restart: unless-stopped
+    # Only temporary data lives here, so nothing is written to disk.
+    command: valkey-server --save "" --maxmemory 256mb --maxmemory-policy volatile-ttl
+    healthcheck: { test: valkey-cli ping, interval: 2s, retries: 30 }
+    networks: [private]
+
+volumes:
+  data:
+  postgres:
+
+networks:
+  public:
+  private: { internal: true }

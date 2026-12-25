@@ -1,0 +1,31 @@
+[package]
+name = "rustmesh-server"
+description = "RustMesh game backend server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustmesh"
+path = "src/main.rs"
+
+[dependencies]
+rustmesh-core.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+redis.workspace = true
+mime_guess.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true

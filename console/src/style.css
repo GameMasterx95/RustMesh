@@ -1,0 +1,61 @@
+@import "tailwindcss";
+@import "@fontsource-variable/archivo";
+@import "@fontsource/ibm-plex-mono/400.css";
+
+/* Verdigris is what copper turns into; rust marks what can hurt. */
+:root {
+  color-scheme: light;
+  --page: #eef1ef;
+  --panel: #ffffff;
+  --sunken: #f5f7f6;
+  --line: #d5dcd8;
+  --ink: #16211e;
+  --soft: #55645f;
+  --accent: #14695e;
+  --accent-ink: #ffffff;
+  --accent-wash: #dcefeb;
+  --rust: #a8401a;
+  --rust-wash: #fae8e0;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0e1513;
+  --panel: #161f1c;
+  --sunken: #111917;
+  --line: #2a3733;
+  --ink: #e6edea;
+  --soft: #9aaaa4;
+  --accent: #58c2b1;
+  --accent-ink: #08211d;
+  --accent-wash: #17352f;
+  --rust: #f0906a;
+  --rust-wash: #3a2018;
+}
+@theme inline {
+  --font-sans: "Archivo Variable", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --color-page: var(--page);
+  --color-panel: var(--panel);
+  --color-sunken: var(--sunken);
+  --color-line: var(--line);
+  --color-ink: var(--ink);
+  --color-soft: var(--soft);
+  --color-accent: var(--accent);
+  --color-accent-ink: var(--accent-ink);
+  --color-accent-wash: var(--accent-wash);
+  --color-rust: var(--rust);
+  --color-rust-wash: var(--rust-wash);
+}
+@layer base {
+  body { @apply bg-page text-ink font-sans text-[15px] leading-normal antialiased; }
+  h1, h2, h3 { text-wrap: balance; }
+  button:not(:disabled), select, summary { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  dialog { margin: auto; }
+  /* Long commands scroll inside their box instead of widening the page. */
+  .grid > * { min-width: 0; }
+  dialog::backdrop { background: rgb(8 16 14 / 0.55); }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}

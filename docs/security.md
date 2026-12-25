@@ -1,0 +1,34 @@
+# Security model
+
+## Project ID and private key
+
+| | Project ID (`prj_…`) | Private key (`sk_…`) |
+|---|---|---|
+| Where it goes | Inside the game | Your own backend or the command line |
+| What it allows | Nothing, it only names the project | Full control of the project |
+| If it leaks | Nothing happens | Regenerate it in Settings and stop the old one at once |
+
+Anything shipped inside a game can be extracted by its players, so the private key must
+never be there. RustMesh stores only a hash of it and cannot show it again.
+
+## Players
+
+- Every request carries the player's session, which is valid in one project only.
+- Passwords are stored with Argon2id.
+- Access tokens last 15 minutes and are signed with Ed25519. Signing out, blocking a player
+  or changing a password takes effect at once.
+- Refresh tokens work once. Reusing one closes the session.
+- Failed sign-ins are limited by address, by account and by both together. If Valkey is
+  down, sign-ins stop instead of running without limits.
+- Signing in never reveals whether an account exists. Registering does, because an email
+  that is taken has to be refused.
+- **Allowed websites** stops other sites from using your project in a browser. It is not a
+  defence against programs that are not browsers.
+
+## Server
+
+- The console has its own port, so you can keep it off the internet.
+- PostgreSQL and Valkey publish no ports.
+- The container runs without root, without capabilities and on a read-only filesystem.
+- The initial password is public, so it only opens the page that replaces it, and the
+  console accepts local connections only until you decide otherwise.
