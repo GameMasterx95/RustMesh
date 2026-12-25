@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Cloud save · RustMesh example</title>
+    <style>
+      :root { color-scheme: light dark; font: 17px/1.5 system-ui, sans-serif; }
+      body { max-width: 26rem; margin: 3rem auto; padding: 0 1rem; }
+      form, #game { display: grid; gap: 0.75rem; margin-top: 1.5rem; }
+      input, button { font: inherit; padding: 0.6rem 0.8rem; }
+      #dig { font-size: 1.4rem; padding: 1.5rem; }
+      #status { min-height: 3em; }
+      [hidden] { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <h1>Gem digger</h1>
+    <p>Dig, close the page, and continue on another device.</p>
+
+    <form id="sign-in" hidden>
+      <input name="login" placeholder="Email, or username if you have an account" autocomplete="username" required />
+      <input name="password" type="password" placeholder="Password" minlength="8" autocomplete="current-password" required />
+      <button value="login">Sign in</button>
+      <button value="register">Create account</button>
+      <button id="guest" type="button" hidden>Play as guest</button>
+    </form>
+
+    <section id="game" hidden>
+      <button id="dig">⛏ Dig</button>
+      <p>Gems: <strong id="gems">0</strong></p>
+      <button id="sign-out">Sign out</button>
+    </section>
+    <p id="status" role="status"></p>
+
+    <script type="module">
+      import { RustMesh } from "../../clients/js/dist/index.js";
+
+      const $ = (id) => document.getElementById(id);
+      const query = new URLSearchParams(location.search);
+      const say = (text) => ($("status").textContent = text);
+
+      const project = query.get("project");
+      if (!project) say("Add ?project=YOUR_PROJECT_ID to the address of this page.");
+      else start(new RustMesh({ url: query.get("url") ?? "http://localhost:7400", project }));
+
+      function start(mesh) {
+        let gems = 0;
+        let version = 0; // 0: there is no save yet
+
+        const guard = (action) => async (event) => {
+          event?.preventDefault();
+          try {
+            await action(event);
+          } catch (e) {
+            say(e.message);
+          }
+        };
+
+        async function load() {
+          const save = await mesh.storage.get("progress", "gems");
+          gems = save?.value.gems ?? 0;
+          version = save?.version ?? 0;
+          $("gems").textContent = gems;
+        }
+        async function showGame() {
+          await load();
+          const me = await mesh.players.me();
+          $("sign-in").hidden = true;
+          $("game").hidden = false;
+          say(`Playing as ${me.username ?? me.email ?? "a guest"}.`);
+        }
+        async function showSignIn() {
+          $("game").hidden = true;
+          $("sign-in").hidden = false;
+          const { methods } = await mesh.auth.methods();
+          $("guest").hidden = !methods.some((m) => m.method === "guest");
+        }
+
+        $("sign-in").onsubmit = guard(async (event) => {
+          const { login, password } = Object.fromEntries(new FormData(event.target));
+          if (event.submitter.value === "register") await mesh.auth.register({ email: login, password });
+          else await mesh.auth.login({ login, password });
+          await showGame();
+        });
+        $("guest").onclick = guard(async () => {
+          await mesh.auth.guest();
+          await showGame();
+        });
+        $("dig").onclick = guard(async () => {
+          $("dig").disabled = true;
+          try {
+            version = await mesh.storage.set("progress", "gems", { gems: gems + 1 }, { ifVersion: version });
+            $("gems").textContent = ++gems;
+            say("Saved.");
+          } catch (e) {
+            if (e.code !== "version_conflict") throw e;
+            await load();
+            say("You played on another device. This is the latest save.");
+          } finally {
+            $("dig").disabled = false;
+          }
+        });
+        mesh.onSignedOut = guard(showSignIn);
+        $("sign-out").onclick = guard(() => mesh.auth.logout());
+
+        guard(async () => ((await mesh.auth.isSignedIn()) ? showGame() : showSignIn()))();
+      }
+    </script>
+  </body>
+</html>

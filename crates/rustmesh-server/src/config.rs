@@ -15,7 +15,7 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Command {
     /// Run the server
-    Serve(Config),
+    Serve(Box<Config>),
     /// Give the first administrator a new random password and print it
     ResetAdmin {
         #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
@@ -52,6 +52,9 @@ pub struct Config {
     pub admin_user: Option<String>,
     #[arg(long, env = "RUSTMESH_ADMIN_PASSWORD", hide_env_values = true)]
     pub admin_password: Option<String>,
+    /// Where Google publishes its signing keys. Only tests change it
+    #[arg(long, env = "RUSTMESH_GOOGLE_CERTS_URL", default_value = crate::google::CERTS_URL, hide = true)]
+    pub google_certs_url: String,
     /// Read the client address from X-Forwarded-For. Enable only behind your own proxy
     #[arg(long, env = "RUSTMESH_TRUST_PROXY", default_value_t = false, action = clap::ArgAction::Set)]
     pub trust_proxy: bool,

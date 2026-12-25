@@ -9,13 +9,15 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use rustmesh_core::{
     Error, ProjectId, audit,
     limiter::Limit,
-    players::{self, Player, Session},
+    methods,
+    players::{self, External, Player, Profile, PublicPlayer, Session},
     projects::{self, Access},
+    storage::{self, Caller, Filter, Object, Op, Scope, Written},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -34,18 +36,34 @@ pub fn router(state: AppState) -> Router {
         .route("/players", get(server_list).post(server_create))
         .route("/players/{player}", get(server_get).patch(server_patch).delete(server_delete))
         .route("/players/{player}/password", put(server_password))
+        .route("/storage", get(server_objects))
+        .route("/storage/batch", post(server_batch))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_key));
     let project = Router::new()
         .route("/auth/register", post(register))
         .route("/auth/login", post(login))
+        .route("/auth/methods", get(login_methods))
+        .route("/auth/methods/{method}", delete(unlink))
+        .route("/auth/guest", post(guest))
+        .route("/auth/google", post(google))
+        .route("/auth/link/email", post(link_email))
+        .route("/auth/link/guest", post(link_guest))
+        .route("/auth/link/google", post(link_google))
         .route("/auth/refresh", post(refresh))
         .route("/auth/logout", post(logout))
         .route("/auth/password", post(change_password))
-        .route("/me", get(me))
+        .route("/me", get(me).patch(patch_me))
+        .route("/players/{player}", get(public_player))
+        .route("/storage", get(list_objects))
+        .route("/storage/batch", post(batch))
+        .route("/storage/{collection}/{key}", get(get_object).put(put_object).delete(delete_object))
+        .route("/data", get(list_data))
+        .route("/data/{collection}/{key}", get(get_data))
         .nest("/server", server)
         .route_layer(middleware::from_fn_with_state(state.clone(), project_scope));
     Router::new()
         .route("/health", get(health))
+        .route("/openapi.yaml", get(async || include_str!("../openapi.yaml")))
         .nest("/v1/{project}", project)
         .fallback(async || ApiError(Error::NotFound("route")))
         .with_state(state)
@@ -153,10 +171,11 @@ async fn register(
     if !access.registration_open {
         return Err(Error::forbidden("registration_closed", "registration is closed").into());
     }
+    methods::require(&s.db, &project, methods::EMAIL).await?;
     s.limiter.hit(&format!("register:{project}:{ip}"), REGISTER_PER_IP).await?;
     let player =
         players::create(&s.db, &project, &b.email, &b.password, b.username.as_deref()).await?;
-    let session = players::open_session(&s.db, &s.signer, &project, player.id).await?;
+    let session = players::open_session(&s.db, &s.signer, &project, player.id, true).await?;
     Ok((StatusCode::CREATED, Json(session)))
 }
 
@@ -173,6 +192,7 @@ async fn login(
     ClientIp(ip): ClientIp,
     Body(b): Body<Login>,
 ) -> ApiResult<Json<Session>> {
+    methods::require(&s.db, &project, methods::EMAIL).await?;
     // Hashed so that cache keys stay short and hold no personal data.
     let account =
         Uuid::from_slice(&rustmesh_core::ids::hash_secret(&b.login.trim().to_lowercase())[..16])
@@ -184,6 +204,124 @@ async fn login(
     let session = players::login(&s.db, &s.signer, &project, &b.login, &b.password).await?;
     s.limiter.clear(&pair).await?;
     Ok(Json(session))
+}
+
+/// What a game needs to draw its sign-in screen.
+async fn login_methods(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    Extension(access): Extension<Access>,
+) -> ApiResult<Json<Value>> {
+    let mut list = methods::list(&s.db, &project).await?;
+    list.retain(|m| m.enabled);
+    let list: Vec<_> =
+        list.iter().map(|m| json!({ "method": m.method, "client_ids": m.client_ids })).collect();
+    Ok(Json(json!({ "registration_open": access.registration_open, "methods": list })))
+}
+
+#[derive(Deserialize)]
+struct Guest {
+    device_id: String,
+}
+
+#[derive(Deserialize)]
+struct GoogleToken {
+    id_token: String,
+}
+
+async fn enter(
+    s: &AppState,
+    project: &ProjectId,
+    access: &Access,
+    ip: &str,
+    ext: External,
+) -> ApiResult<(StatusCode, Json<Session>)> {
+    let mut may_create = false;
+    if access.registration_open {
+        // Only spends the registration budget if an account may really be created.
+        let known = players::identity_exists(&s.db, project, &ext).await?;
+        if !known {
+            s.limiter.hit(&format!("register:{project}:{ip}"), REGISTER_PER_IP).await?;
+        }
+        may_create = true;
+    }
+    let session = players::sign_in_external(&s.db, &s.signer, project, &ext, may_create).await?;
+    let status = if session.created { StatusCode::CREATED } else { StatusCode::OK };
+    Ok((status, Json(session)))
+}
+
+async fn guest(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    Extension(access): Extension<Access>,
+    ClientIp(ip): ClientIp,
+    Body(b): Body<Guest>,
+) -> ApiResult<(StatusCode, Json<Session>)> {
+    methods::require(&s.db, &project, methods::GUEST).await?;
+    s.limiter.hit(&format!("login:{project}:{ip}"), LOGIN_PER_IP).await?;
+    enter(&s, &project, &access, &ip, External::guest(&b.device_id)?).await
+}
+
+async fn google(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    Extension(access): Extension<Access>,
+    ClientIp(ip): ClientIp,
+    Body(b): Body<GoogleToken>,
+) -> ApiResult<(StatusCode, Json<Session>)> {
+    let method = methods::require(&s.db, &project, methods::GOOGLE).await?;
+    s.limiter.hit(&format!("login:{project}:{ip}"), LOGIN_PER_IP).await?;
+    let ext = s.google.verify(&b.id_token, &method.client_ids).await?;
+    enter(&s, &project, &access, &ip, ext).await
+}
+
+#[derive(Deserialize)]
+struct EmailAndPassword {
+    email: String,
+    password: String,
+}
+
+async fn link_email(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    auth: Auth,
+    Body(b): Body<EmailAndPassword>,
+) -> ApiResult<Json<Player>> {
+    methods::require(&s.db, &project, methods::EMAIL).await?;
+    s.limiter.hit(&format!("password:{project}:{}", auth.player.id), PASSWORD_CHANGE).await?;
+    Ok(Json(players::link_email(&s.db, &project, auth.player.id, &b.email, &b.password).await?))
+}
+
+async fn link_guest(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    auth: Auth,
+    Body(b): Body<Guest>,
+) -> ApiResult<Json<Player>> {
+    methods::require(&s.db, &project, methods::GUEST).await?;
+    let ext = External::guest(&b.device_id)?;
+    Ok(Json(players::link(&s.db, &project, auth.player.id, &ext).await?))
+}
+
+async fn link_google(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    auth: Auth,
+    Body(b): Body<GoogleToken>,
+) -> ApiResult<Json<Player>> {
+    let method = methods::require(&s.db, &project, methods::GOOGLE).await?;
+    let ext = s.google.verify(&b.id_token, &method.client_ids).await?;
+    Ok(Json(players::link(&s.db, &project, auth.player.id, &ext).await?))
+}
+
+async fn unlink(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    auth: Auth,
+    Params((_, method)): Params<(String, String)>,
+) -> ApiResult<Json<Player>> {
+    let player = auth.player.id;
+    Ok(Json(players::unlink(&s.db, &project, player, auth.session, &method).await?))
 }
 
 #[derive(Deserialize)]
@@ -246,6 +384,175 @@ async fn me(auth: Auth) -> Json<Player> {
     Json(auth.player)
 }
 
+async fn patch_me(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    auth: Auth,
+    Body(b): Body<Profile>,
+) -> ApiResult<Json<Player>> {
+    Ok(Json(players::update_profile(&s.db, &project, auth.player.id, &b).await?))
+}
+
+async fn public_player(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    _auth: Auth,
+    Params((_, player)): Params<(String, Uuid)>,
+) -> ApiResult<Json<PublicPlayer>> {
+    Ok(Json(players::get_public(&s.db, &project, player).await?))
+}
+
+// Stored objects -------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct ObjectsQuery {
+    /// A player id, or `*` for every player.
+    pub owner: Option<String>,
+    pub collection: Option<String>,
+    pub key: Option<String>,
+    /// JSON that the value must contain, e.g. `{"level":7}`.
+    #[serde(rename = "where")]
+    pub contains: Option<String>,
+    pub before: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+pub async fn find_objects(
+    s: &AppState,
+    project: &ProjectId,
+    caller: Caller,
+    default: Scope,
+    q: ObjectsQuery,
+) -> ApiResult<Json<storage::Page>> {
+    let bad = |m: &str| Error::invalid("invalid_request", m);
+    let scope = match q.owner.as_deref() {
+        None => default,
+        Some("*") => Scope::Everyone,
+        Some(id) => Scope::Player(id.parse().map_err(|_| bad("owner must be a player id or *"))?),
+    };
+    let contains: Option<Value> = q
+        .contains
+        .as_deref()
+        .map(|w| serde_json::from_str(w).map_err(|_| bad("where must be valid JSON")))
+        .transpose()?;
+    let filter = Filter {
+        collection: q.collection.as_deref(),
+        key: q.key.as_deref(),
+        contains: contains.as_ref(),
+        before: q.before,
+        limit: q.limit.unwrap_or(50),
+    };
+    Ok(Json(storage::list(&s.db, project, caller, scope, filter).await?))
+}
+
+async fn list_objects(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    auth: Auth,
+    Search(q): Search<ObjectsQuery>,
+) -> ApiResult<Json<storage::Page>> {
+    let id = auth.player.id;
+    find_objects(&s, &project, Caller::Player(id), Scope::Player(id), q).await
+}
+
+#[derive(Deserialize)]
+struct OwnerQuery {
+    owner: Option<Uuid>,
+}
+
+async fn get_object(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    auth: Auth,
+    Params((_, collection, key)): Params<(String, String, String)>,
+    Search(q): Search<OwnerQuery>,
+) -> ApiResult<Json<Object>> {
+    let id = auth.player.id;
+    let owner = Some(q.owner.unwrap_or(id));
+    let caller = Caller::Player(id);
+    Ok(Json(storage::get(&s.db, &project, caller, owner, &collection, &key).await?))
+}
+
+#[derive(Deserialize)]
+struct PutObject {
+    value: Value,
+    read: Option<storage::Access>,
+    if_version: Option<i64>,
+}
+
+async fn put_object(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    auth: Auth,
+    Params((_, collection, key)): Params<(String, String, String)>,
+    Body(b): Body<PutObject>,
+) -> ApiResult<Json<Written>> {
+    let op = Op::Set {
+        collection,
+        key,
+        value: b.value,
+        owner: None,
+        read: b.read,
+        write: None,
+        if_version: b.if_version,
+    };
+    let caller = Caller::Player(auth.player.id);
+    Ok(Json(storage::apply(&s.db, &project, caller, vec![op]).await?.remove(0)))
+}
+
+#[derive(Deserialize)]
+struct VersionQuery {
+    if_version: Option<i64>,
+}
+
+async fn delete_object(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    auth: Auth,
+    Params((_, collection, key)): Params<(String, String, String)>,
+    Search(q): Search<VersionQuery>,
+) -> ApiResult<StatusCode> {
+    let op = Op::Delete { collection, key, owner: None, if_version: q.if_version };
+    storage::apply(&s.db, &project, Caller::Player(auth.player.id), vec![op]).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct Batch {
+    pub operations: Vec<Op>,
+}
+
+async fn batch(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    auth: Auth,
+    Body(b): Body<Batch>,
+) -> ApiResult<Json<Value>> {
+    let caller = Caller::Player(auth.player.id);
+    let results = storage::apply(&s.db, &project, caller, b.operations).await?;
+    Ok(Json(json!({ "results": results })))
+}
+
+async fn list_data(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    auth: Auth,
+    Search(q): Search<ObjectsQuery>,
+) -> ApiResult<Json<storage::Page>> {
+    let q = ObjectsQuery { owner: None, ..q };
+    find_objects(&s, &project, Caller::Player(auth.player.id), Scope::Project, q).await
+}
+
+async fn get_data(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    auth: Auth,
+    Params((_, collection, key)): Params<(String, String, String)>,
+) -> ApiResult<Json<Object>> {
+    let caller = Caller::Player(auth.player.id);
+    Ok(Json(storage::get(&s.db, &project, caller, None, &collection, &key).await?))
+}
+
 // Server-to-server, with the project's private key ---------------------------------
 
 async fn require_key(
@@ -255,9 +562,10 @@ async fn require_key(
     req: Request,
     next: Next,
 ) -> ApiResult<Response> {
-    // Browsers always send one of these. Refusing them exposes the mistake of shipping
+    // Browsers send at least one of these when they call another site. (Node's fetch sends
+    // Sec-Fetch-Mode, so that one proves nothing.) Refusing them exposes the mistake of shipping
     // the private key inside a web game while it is still being developed.
-    if headers.contains_key(header::ORIGIN) || headers.contains_key("sec-fetch-mode") {
+    if headers.contains_key(header::ORIGIN) || headers.contains_key("sec-fetch-site") {
         return Err(Error::forbidden(
             "private_key_in_browser",
             "the private key must never be used from a browser or a game client",
@@ -275,6 +583,7 @@ const KEY_ACTOR: &str = "private key";
 #[derive(Deserialize)]
 pub struct ListQuery {
     pub search: Option<String>,
+    pub method: Option<String>,
     pub before: Option<Uuid>,
     pub limit: Option<i64>,
 }
@@ -285,7 +594,10 @@ async fn server_list(
     Search(q): Search<ListQuery>,
 ) -> ApiResult<Json<players::Page>> {
     let limit = q.limit.unwrap_or(50);
-    Ok(Json(players::list(&s.db, &project, q.search.as_deref(), q.before, limit).await?))
+    Ok(Json(
+        players::list(&s.db, &project, q.search.as_deref(), q.method.as_deref(), q.before, limit)
+            .await?,
+    ))
 }
 
 async fn server_create(
@@ -354,4 +666,22 @@ async fn server_delete(
     let target = player.to_string();
     audit::record(&s.db, KEY_ACTOR, "player.delete", Some(&project), Some(&target), &ip).await?;
     Ok(Json(json!({ "deleted": player })))
+}
+
+/// Without `owner` it lists the project's own data.
+async fn server_objects(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    Search(q): Search<ObjectsQuery>,
+) -> ApiResult<Json<storage::Page>> {
+    find_objects(&s, &project, Caller::Server, Scope::Project, q).await
+}
+
+async fn server_batch(
+    State(s): State<AppState>,
+    Extension(project): Extension<ProjectId>,
+    Body(b): Body<Batch>,
+) -> ApiResult<Json<Value>> {
+    let results = storage::apply(&s.db, &project, Caller::Server, b.operations).await?;
+    Ok(Json(json!({ "results": results })))
 }

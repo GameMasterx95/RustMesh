@@ -22,7 +22,7 @@ async fn main() -> ExitCode {
         .unwrap_or_else(|_| EnvFilter::new("info,sqlx::postgres::notice=warn"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
     let result = match Cli::parse().command {
-        Command::Serve(config) => serve(config).await,
+        Command::Serve(config) => serve(*config).await,
         Command::ResetAdmin { database_url } => reset_admin(&database_url).await,
         Command::Healthcheck { api_addr } => healthcheck(api_addr.port()).await,
     };

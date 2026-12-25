@@ -4,9 +4,11 @@ pub mod audit;
 pub mod error;
 pub mod ids;
 pub mod limiter;
+pub mod methods;
 pub mod password;
 pub mod players;
 pub mod projects;
+pub mod storage;
 pub mod tokens;
 
 pub use error::{Error, Result};

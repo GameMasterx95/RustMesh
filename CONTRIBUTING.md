@@ -8,7 +8,8 @@ your machine; there is no hosted CI.
 ```
 
 It checks formatting and lints, runs the Rust tests against real PostgreSQL and Valkey in
-temporary containers, and tests and builds the console. Run it before a pull request.
+temporary containers, tests the JavaScript client against a real server, and tests and
+builds the console. Run it before a pull request.
 
 ## Working on it
 
@@ -27,6 +28,8 @@ reload.
 |---|---|
 | `crates/rustmesh-core` | Projects, players, sessions and limits. No HTTP |
 | `crates/rustmesh-server` | The `rustmesh` program: game API, console API, startup |
+| `clients/js`, `clients/rust` | Clients that games use |
+| `examples` | Small programs that show how to use them |
 | `console` | Web console |
 | `migrations` | Database schema. Never edit one that was released; add another |
 
@@ -35,4 +38,5 @@ reload.
 - Code, comments, commits and docs are in English. Console texts need English and Spanish.
 - Every query on project data takes a `ProjectId`, and new data needs a test showing that
   one project cannot reach another's.
+- A new route also goes in `crates/rustmesh-server/openapi.yaml`; a test compares them.
 - Say what you tested in the pull request.

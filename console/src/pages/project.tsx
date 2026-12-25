@@ -6,10 +6,12 @@ import { type Me, type Project, call } from "../api";
 import { errorText, when } from "../i18n";
 import { Button, Card, CopyBox, Dialog, Field, Form, Loadable, Notice, ProjectImage, inputClass, useToast } from "../ui";
 import { ActivityList } from "./activity";
+import { Data } from "./data";
+import { LoginMethods } from "./login";
 import { Players } from "./players";
 import { KeyDialog } from "./projects";
 
-const tabs = ["overview", "players", "settings", "activity"] as const;
+const tabs = ["overview", "players", "data", "login", "settings", "activity"] as const;
 
 export function ProjectPage({ me }: { me: Me }) {
   const { t } = useTranslation();
@@ -41,6 +43,10 @@ export function ProjectPage({ me }: { me: Me }) {
             </nav>
             {tab === "players" ? (
               <Players project={p.id} />
+            ) : tab === "data" ? (
+              <Data project={p.id} />
+            ) : tab === "login" ? (
+              <LoginMethods project={p.id} />
             ) : tab === "settings" ? (
               <Settings project={p} />
             ) : tab === "activity" ? (

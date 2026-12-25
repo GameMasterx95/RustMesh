@@ -14,7 +14,9 @@ never be there. RustMesh stores only a hash of it and cannot show it again.
 ## Players
 
 - Every request carries the player's session, which is valid in one project only.
-- Passwords are stored with Argon2id.
+- Passwords are stored with Argon2id. Of a guest's device secret, only a hash is stored.
+- Google sign-ins must carry Google's signature and one of the project's own client IDs.
+- Accounts are never joined because their email matches.
 - Access tokens last 15 minutes and are signed with Ed25519. Signing out, blocking a player
   or changing a password takes effect at once.
 - Refresh tokens work once. Reusing one closes the session.
@@ -24,6 +26,14 @@ never be there. RustMesh stores only a hash of it and cannot show it again.
   that is taken has to be refused.
 - **Allowed websites** stops other sites from using your project in a browser. It is not a
   defence against programs that are not browsers.
+
+## Saved data
+
+- A game runs on the player's machine, so the player can change what it sends. Anything worth
+  cheating for must be written by your backend; see
+  [what players may change](storage.md#who-can-read-and-change-it).
+- Private objects, and those hidden from players, look the same as missing ones.
+- A player can keep up to 1000 objects of 256 KB each.
 
 ## Server
 

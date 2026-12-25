@@ -1,0 +1,549 @@
+openapi: 3.1.0
+info:
+  title: RustMesh game API
+  version: 0.2.0
+  license: { name: Apache-2.0, identifier: Apache-2.0 }
+  description: |
+    What games and game backends call. Guides: https://github.com/GameMasterx95/RustMesh/tree/main/docs
+servers:
+  - url: http://localhost:7400
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      tags: [Server]
+      summary: "Whether the server and its databases work"
+      security: []
+      responses:
+        "200": { description: Done }
+        default: { $ref: '#/components/responses/Error' }
+  /openapi.yaml:
+    get:
+      operationId: getOpenapi
+      tags: [Server]
+      summary: "This document"
+      security: []
+      responses:
+        "200": { description: Done }
+  /v1/{project}/auth/methods:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    get:
+      operationId: getAuthMethods
+      tags: [Accounts]
+      summary: "Ways to sign in that the project accepts"
+      security: []
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/LoginMethods' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/auth/register:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    post:
+      operationId: postAuthRegister
+      tags: [Accounts]
+      summary: "Create an account with email and password"
+      security: []
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Register' } } } }
+      responses:
+        "201": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Session' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/auth/login:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    post:
+      operationId: postAuthLogin
+      tags: [Accounts]
+      summary: "Sign in with email or username"
+      security: []
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Login' } } } }
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Session' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/auth/guest:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    post:
+      operationId: postAuthGuest
+      tags: [Accounts]
+      summary: "Sign in with a device; creates the player the first time (201)"
+      security: []
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Guest' } } } }
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Session' } } } }
+        "201": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Session' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/auth/google:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    post:
+      operationId: postAuthGoogle
+      tags: [Accounts]
+      summary: "Sign in with a Google ID token; creates the player the first time (201)"
+      security: []
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Google' } } } }
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Session' } } } }
+        "201": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Session' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/auth/refresh:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    post:
+      operationId: postAuthRefresh
+      tags: [Accounts]
+      summary: "Swap a refresh token for a new session. Each token works once"
+      security: []
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Refresh' } } } }
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Session' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/auth/logout:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    post:
+      operationId: postAuthLogout
+      tags: [Accounts]
+      summary: "Close this session, or all of them"
+      security: [{ playerSession: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Logout' } } } }
+      responses:
+        "204": { description: Done }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/auth/password:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    post:
+      operationId: postAuthPassword
+      tags: [Accounts]
+      summary: "Change the password and close the other sessions"
+      security: [{ playerSession: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ChangePassword' } } } }
+      responses:
+        "204": { description: Done }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/auth/link/email:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    post:
+      operationId: postAuthLinkEmail
+      tags: [Accounts]
+      summary: "Add email and password to this player"
+      security: [{ playerSession: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/EmailAndPassword' } } } }
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Player' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/auth/link/guest:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    post:
+      operationId: postAuthLinkGuest
+      tags: [Accounts]
+      summary: "Add this device to this player"
+      security: [{ playerSession: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Guest' } } } }
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Player' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/auth/link/google:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    post:
+      operationId: postAuthLinkGoogle
+      tags: [Accounts]
+      summary: "Add a Google account to this player"
+      security: [{ playerSession: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Google' } } } }
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Player' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/auth/methods/{method}:
+    parameters: [{ $ref: '#/components/parameters/project' }, { $ref: '#/components/parameters/method' }]
+    delete:
+      operationId: deleteAuthMethodsMethod
+      tags: [Accounts]
+      summary: "Remove a way to sign in, never the last one"
+      security: [{ playerSession: [] }]
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Player' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/me:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    get:
+      operationId: getMe
+      tags: [Accounts]
+      summary: "The signed-in player"
+      security: [{ playerSession: [] }]
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Player' } } } }
+        default: { $ref: '#/components/responses/Error' }
+    patch:
+      operationId: patchMe
+      tags: [Accounts]
+      summary: "Change the profile. Omitted fields stay; an empty text clears one"
+      security: [{ playerSession: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Profile' } } } }
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Player' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/players/{player}:
+    parameters: [{ $ref: '#/components/parameters/project' }, { $ref: '#/components/parameters/player' }]
+    get:
+      operationId: getPlayersPlayer
+      tags: [Accounts]
+      summary: "Public profile of any player"
+      security: [{ playerSession: [] }]
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/PublicPlayer' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/storage:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    get:
+      operationId: getStorage
+      tags: [Data]
+      summary: "List the player's objects, or public ones of others"
+      security: [{ playerSession: [] }]
+      parameters: [{ $ref: '#/components/parameters/owner' }, { $ref: '#/components/parameters/in_collection' }, { $ref: '#/components/parameters/with_key' }, { $ref: '#/components/parameters/where' }, { $ref: '#/components/parameters/before' }, { $ref: '#/components/parameters/limit' }]
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/ObjectPage' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/storage/batch:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    post:
+      operationId: postStorageBatch
+      tags: [Data]
+      summary: "Apply up to 100 operations, all or none"
+      security: [{ playerSession: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Batch' } } } }
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/BatchResult' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/storage/{collection}/{key}:
+    parameters: [{ $ref: '#/components/parameters/project' }, { $ref: '#/components/parameters/collection' }, { $ref: '#/components/parameters/key' }]
+    get:
+      operationId: getStorageCollectionKey
+      tags: [Data]
+      summary: "Read an object"
+      security: [{ playerSession: [] }]
+      parameters: [{ $ref: '#/components/parameters/owner' }]
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Object' } } } }
+        default: { $ref: '#/components/responses/Error' }
+    put:
+      operationId: putStorageCollectionKey
+      tags: [Data]
+      summary: "Create or replace an object"
+      security: [{ playerSession: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/PutObject' } } } }
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Written' } } } }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      operationId: deleteStorageCollectionKey
+      tags: [Data]
+      summary: "Delete an object"
+      security: [{ playerSession: [] }]
+      parameters: [{ $ref: '#/components/parameters/if_version' }]
+      responses:
+        "204": { description: Done }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/data:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    get:
+      operationId: getData
+      tags: [Data]
+      summary: "List the project's public objects"
+      security: [{ playerSession: [] }]
+      parameters: [{ $ref: '#/components/parameters/in_collection' }, { $ref: '#/components/parameters/with_key' }, { $ref: '#/components/parameters/where' }, { $ref: '#/components/parameters/before' }, { $ref: '#/components/parameters/limit' }]
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/ObjectPage' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/data/{collection}/{key}:
+    parameters: [{ $ref: '#/components/parameters/project' }, { $ref: '#/components/parameters/collection' }, { $ref: '#/components/parameters/key' }]
+    get:
+      operationId: getDataCollectionKey
+      tags: [Data]
+      summary: "Read one of the project's public objects"
+      security: [{ playerSession: [] }]
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Object' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/server/players:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    get:
+      operationId: getServerPlayers
+      tags: [Backend (private key)]
+      summary: "List players, newest first"
+      security: [{ privateKey: [] }]
+      parameters: [{ $ref: '#/components/parameters/search' }, { $ref: '#/components/parameters/in_method' }, { $ref: '#/components/parameters/before_player' }, { $ref: '#/components/parameters/limit' }]
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/PlayerPage' } } } }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: postServerPlayers
+      tags: [Backend (private key)]
+      summary: "Create a player with email and password"
+      security: [{ privateKey: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Register' } } } }
+      responses:
+        "201": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Player' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/server/players/{player}:
+    parameters: [{ $ref: '#/components/parameters/project' }, { $ref: '#/components/parameters/player' }]
+    get:
+      operationId: getServerPlayersPlayer
+      tags: [Backend (private key)]
+      summary: "Read a player"
+      security: [{ privateKey: [] }]
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Player' } } } }
+        default: { $ref: '#/components/responses/Error' }
+    patch:
+      operationId: patchServerPlayersPlayer
+      tags: [Backend (private key)]
+      summary: "Block or unblock a player"
+      security: [{ privateKey: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/PatchPlayer' } } } }
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Player' } } } }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      operationId: deleteServerPlayersPlayer
+      tags: [Backend (private key)]
+      summary: "Delete a player and all their data"
+      security: [{ privateKey: [] }]
+      responses:
+        "200": { description: Done }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/server/players/{player}/password:
+    parameters: [{ $ref: '#/components/parameters/project' }, { $ref: '#/components/parameters/player' }]
+    put:
+      operationId: putServerPlayersPlayerPassword
+      tags: [Backend (private key)]
+      summary: "Set a password and sign the player out"
+      security: [{ privateKey: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/NewPassword' } } } }
+      responses:
+        "204": { description: Done }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/server/storage:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    get:
+      operationId: getServerStorage
+      tags: [Backend (private key)]
+      summary: "List objects: the project's by default, a player's, or everyone's with owner=*"
+      security: [{ privateKey: [] }]
+      parameters: [{ $ref: '#/components/parameters/owner' }, { $ref: '#/components/parameters/in_collection' }, { $ref: '#/components/parameters/with_key' }, { $ref: '#/components/parameters/where' }, { $ref: '#/components/parameters/before' }, { $ref: '#/components/parameters/limit' }]
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/ObjectPage' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/server/storage/batch:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    post:
+      operationId: postServerStorageBatch
+      tags: [Backend (private key)]
+      summary: "Apply up to 100 operations on any object, all or none"
+      security: [{ privateKey: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ServerBatch' } } } }
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/BatchResult' } } } }
+        default: { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    playerSession: { type: http, scheme: bearer, description: "The access_token of a session" }
+    privateKey: { type: http, scheme: bearer, description: "The project's sk_… key. Never inside a game" }
+  responses:
+    Error:
+      description: Match on `error.code`, which is stable
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: object
+                required: [code, message]
+                properties: { code: { type: string }, message: { type: string } }
+  parameters:
+    project: { name: project, in: path, required: true, schema: { type: string, pattern: "^prj_[a-z0-9]{20}$" } }
+    player: { name: player, in: path, required: true, schema: { type: string, format: uuid } }
+    method: { name: method, in: path, required: true, schema: { $ref: '#/components/schemas/Method' } }
+    collection: { name: collection, in: path, required: true, schema: { $ref: '#/components/schemas/Name' } }
+    key: { name: key, in: path, required: true, schema: { $ref: '#/components/schemas/Name' } }
+    owner: { name: owner, in: query, description: "A player id. In lists, * means every player", schema: { type: string } }
+    in_collection: { name: collection, in: query, schema: { $ref: '#/components/schemas/Name' } }
+    with_key: { name: key, in: query, schema: { $ref: '#/components/schemas/Name' } }
+    where: { name: where, in: query, description: "JSON that the value must contain", schema: { type: string }, example: '{"level":7}' }
+    before: { name: before, in: query, description: "`next` of the previous page", schema: { type: integer } }
+    before_player: { name: before, in: query, description: "`next` of the previous page", schema: { type: string, format: uuid } }
+    limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+    search: { name: search, in: query, description: "Part of an email, name or id", schema: { type: string } }
+    in_method: { name: method, in: query, schema: { $ref: '#/components/schemas/Method' } }
+    if_version: { name: if_version, in: query, schema: { type: integer } }
+  schemas:
+    Method: { type: string, enum: [email, google, guest] }
+    Name: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_.:-]+$" }
+    Password: { type: string, minLength: 8, maxLength: 256 }
+    Register:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { $ref: '#/components/schemas/Password' }
+        username: { type: [string, "null"], pattern: "^[A-Za-z0-9_.-]{3,32}$" }
+    Login:
+      type: object
+      required: [login, password]
+      properties: { login: { type: string, description: Email or username }, password: { type: string } }
+    EmailAndPassword:
+      type: object
+      required: [email, password]
+      properties: { email: { type: string, format: email }, password: { $ref: '#/components/schemas/Password' } }
+    Guest:
+      type: object
+      required: [device_id]
+      properties: { device_id: { type: string, minLength: 16, maxLength: 128, description: "Random and secret: it works as a password" } }
+    Google:
+      type: object
+      required: [id_token]
+      properties: { id_token: { type: string } }
+    Refresh:
+      type: object
+      required: [refresh_token]
+      properties: { refresh_token: { type: string } }
+    Logout:
+      type: object
+      properties: { everywhere: { type: boolean, default: false } }
+    ChangePassword:
+      type: object
+      required: [current_password, new_password]
+      properties: { current_password: { type: string }, new_password: { $ref: '#/components/schemas/Password' } }
+    NewPassword:
+      type: object
+      required: [password]
+      properties: { password: { $ref: '#/components/schemas/Password' } }
+    PatchPlayer:
+      type: object
+      required: [disabled]
+      properties: { disabled: { type: boolean } }
+    Profile:
+      type: object
+      properties:
+        username: { type: string }
+        display_name: { type: string, maxLength: 50 }
+        avatar_url: { type: string, maxLength: 500, description: "https:// only" }
+        language: { type: string, maxLength: 35, examples: [en, es-MX] }
+    PublicPlayer:
+      type: object
+      required: [id, username, display_name, avatar_url]
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: [string, "null"] }
+        display_name: { type: [string, "null"] }
+        avatar_url: { type: [string, "null"] }
+    Player:
+      allOf:
+        - $ref: '#/components/schemas/PublicPlayer'
+        - type: object
+          required: [email, language, disabled, created_at, last_login_at, methods]
+          properties:
+            email: { type: [string, "null"], description: Null without email and password }
+            language: { type: [string, "null"] }
+            disabled: { type: boolean }
+            created_at: { type: string, format: date-time }
+            last_login_at: { type: [string, "null"], format: date-time }
+            methods:
+              type: array
+              items:
+                type: object
+                required: [method, label, linked_at]
+                properties:
+                  method: { $ref: '#/components/schemas/Method' }
+                  label: { type: [string, "null"] }
+                  linked_at: { type: string, format: date-time }
+    PlayerPage:
+      type: object
+      required: [players, next]
+      properties:
+        players: { type: array, items: { $ref: '#/components/schemas/Player' } }
+        next: { type: [string, "null"], format: uuid }
+    Session:
+      type: object
+      required: [player, access_token, refresh_token, expires_in, created]
+      properties:
+        player: { $ref: '#/components/schemas/Player' }
+        access_token: { type: string }
+        refresh_token: { type: string }
+        expires_in: { type: integer, description: Seconds }
+        created: { type: boolean, description: This call created the account }
+    LoginMethods:
+      type: object
+      required: [registration_open, methods]
+      properties:
+        registration_open: { type: boolean }
+        methods:
+          type: array
+          items:
+            type: object
+            required: [method, client_ids]
+            properties:
+              method: { $ref: '#/components/schemas/Method' }
+              client_ids: { type: array, items: { type: string } }
+    Object:
+      type: object
+      required: [collection, key, owner, value, read, write, version, created_at, updated_at]
+      properties:
+        collection: { $ref: '#/components/schemas/Name' }
+        key: { $ref: '#/components/schemas/Name' }
+        owner: { type: [string, "null"], format: uuid, description: Null for the project's data }
+        value: { description: "Any JSON, up to 256 KB" }
+        read: { type: string, enum: [owner, public, server] }
+        write: { type: string, enum: [owner, server] }
+        version: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    ObjectPage:
+      type: object
+      required: [objects, next]
+      properties:
+        objects: { type: array, items: { $ref: '#/components/schemas/Object' } }
+        next: { type: [integer, "null"] }
+    PutObject:
+      type: object
+      required: [value]
+      properties:
+        value: {}
+        read: { type: [string, "null"], enum: [owner, public, null] }
+        if_version: { type: [integer, "null"], description: "Expected version; 0 means it must not exist" }
+    Written:
+      type: object
+      required: [collection, key, version]
+      properties:
+        collection: { type: string }
+        key: { type: string }
+        version: { type: [integer, "null"], description: Null once deleted }
+    BatchResult:
+      type: object
+      required: [results]
+      properties: { results: { type: array, items: { $ref: '#/components/schemas/Written' } } }
+    Operation:
+      type: object
+      required: [op, collection, key]
+      properties:
+        op: { type: string, enum: [set, delete] }
+        collection: { $ref: '#/components/schemas/Name' }
+        key: { $ref: '#/components/schemas/Name' }
+        value: { description: Required to set }
+        read: { type: [string, "null"], enum: [owner, public, null] }
+        if_version: { type: [integer, "null"] }
+    Batch:
+      type: object
+      required: [operations]
+      properties: { operations: { type: array, minItems: 1, maxItems: 100, items: { $ref: '#/components/schemas/Operation' } } }
+    ServerOperation:
+      type: object
+      required: [op, collection, key]
+      properties:
+        op: { type: string, enum: [set, delete] }
+        collection: { $ref: '#/components/schemas/Name' }
+        key: { $ref: '#/components/schemas/Name' }
+        owner: { type: [string, "null"], format: uuid, description: "Omit for the project's own data" }
+        value: { description: Required to set }
+        read: { type: [string, "null"], enum: [owner, public, server, null] }
+        write: { type: [string, "null"], enum: [owner, server, null], description: "Defaults to server" }
+        if_version: { type: [integer, "null"] }
+    ServerBatch:
+      type: object
+      required: [operations]
+      properties: { operations: { type: array, minItems: 1, maxItems: 100, items: { $ref: '#/components/schemas/ServerOperation' } } }

@@ -10,6 +10,7 @@ FROM rust:1-trixie AS server
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
+COPY clients/rust clients/rust
 COPY migrations migrations
 COPY --from=console /src/console/dist console/dist
 # The cache mount is not part of the image, so the binary is copied out of it.

@@ -15,7 +15,9 @@ rustmesh-core.workspace = true
 axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
+jsonwebtoken.workspace = true
 redis.workspace = true
+reqwest.workspace = true
 mime_guess.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
@@ -28,4 +30,5 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-reqwest.workspace = true
+rsa = "0.9"
+base64.workspace = true

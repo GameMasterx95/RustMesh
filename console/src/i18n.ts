@@ -27,9 +27,10 @@ export function errorText(e: unknown): string {
   return i18n.t(`errors.${e.code}`, { minutes, defaultValue: e.message });
 }
 
-export function when(date: string | null): string {
+export function when(date: string | null, style: "minute" | "day" = "minute"): string {
   if (!date) return i18n.t("common.never");
-  return new Intl.DateTimeFormat(i18n.language, { dateStyle: "medium", timeStyle: "short" }).format(
-    new Date(date),
-  );
+  return new Intl.DateTimeFormat(i18n.language, {
+    dateStyle: "medium",
+    timeStyle: style === "minute" ? "short" : undefined,
+  }).format(new Date(date));
 }

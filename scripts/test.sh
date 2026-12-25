@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs every check locally: formatting, lints, Rust tests and the console build.
+# Runs every check locally: formatting, lints, Rust tests, the console and the JS client.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -11,7 +11,12 @@ rust() {
   cargo fmt --check
   cargo clippy --workspace --all-targets -- -D warnings
   compose up -d --wait
-  cargo test --workspace
+  cargo build --bin rustmesh
+  cargo test --workspace --no-fail-fast &
+  tests=$!
+  # Uses the databases and the server built above.
+  (cd clients/js && pnpm install --frozen-lockfile && pnpm test)
+  wait $tests
 }
 console() {
   cd console

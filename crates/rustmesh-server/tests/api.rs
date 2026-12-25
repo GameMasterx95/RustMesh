@@ -34,6 +34,10 @@ async fn listen(app: axum::Router) -> String {
 impl Server {
     /// A server on its own empty database, with the default credentials.
     async fn fresh() -> Self {
+        Self::with_google(rustmesh_server::google::CERTS_URL.into()).await
+    }
+
+    async fn with_google(google_certs_url: String) -> Self {
         static N: AtomicU32 = AtomicU32::new(1);
         let n = N.fetch_add(1, Ordering::Relaxed);
         let name = format!("t{}", Uuid::now_v7().simple());
@@ -52,6 +56,7 @@ impl Server {
             admin_user: None,
             admin_password: None,
             trust_proxy: true,
+            google_certs_url,
         };
         let state = AppState::start(&config).await.unwrap();
         let p = std::process::id();
@@ -67,7 +72,11 @@ impl Server {
 
     /// Same, with the administrator past the forced password change.
     async fn ready() -> Self {
-        let mut s = Self::fresh().await;
+        Self::fresh().await.past_first_login().await
+    }
+
+    async fn past_first_login(mut self) -> Self {
+        let s = &mut self;
         s.sign_in("admin", "rustmesh").await;
         let (st, _) = s
             .console(
@@ -77,7 +86,7 @@ impl Server {
             )
             .await;
         assert_eq!(st, 200);
-        s
+        self
     }
 
     async fn sign_in(&mut self, user: &str, pass: &str) -> Value {
@@ -150,6 +159,26 @@ impl Server {
     async fn me(&self, project: &str, session: &Value) -> StatusCode {
         let token = text(&session["access_token"]);
         self.api(Method::GET, &format!("{project}/me"), Some(&token), Value::Null).await.0
+    }
+}
+
+impl Server {
+    async fn method(&self, project: &str, method: &str, body: Value) -> (StatusCode, Value) {
+        self.console(Method::PUT, &format!("/projects/{project}/login/{method}"), body).await
+    }
+
+    /// Call as a player and return the status and the error code or the body.
+    async fn play(
+        &self,
+        method: Method,
+        project: &str,
+        path: &str,
+        who: &Value,
+        body: Value,
+    ) -> (u16, Value) {
+        let token = text(&who["access_token"]);
+        let (st, v) = self.api(method, &format!("{project}{path}"), Some(&token), body).await;
+        (st.as_u16(), v)
     }
 }
 
@@ -498,4 +527,478 @@ async fn health_and_unknown_routes() {
     assert_eq!((st.as_u16(), code(&v)), (404, "not_found"));
     let (st, _) = s.console(Method::GET, "/me", Value::Null).await;
     assert_eq!(st, 401);
+}
+
+#[tokio::test]
+async fn existing_accounts_survive_the_upgrade() {
+    let name = format!("t{}", Uuid::now_v7().simple());
+    let mut pg = PgConnection::connect(PG).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&mut pg)
+        .await
+        .unwrap();
+    let mut db = PgConnection::connect(&format!("{PG}/{name}")).await.unwrap();
+    sqlx::raw_sql(include_str!("../../../migrations/0001_init.sql"))
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO projects (id, name) VALUES ('p', 'Old');
+         INSERT INTO players (project_id, id, email, password_hash)
+         VALUES ('p', '019b5f0c-7d1e-7c53-a3f5-0f2f6c1f3a11', 'a@example.com', 'hash')",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!("../../../migrations/0002_login_methods_and_storage.sql"))
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let (method, email): (String, String) = sqlx::query_as(
+        "SELECT i.method, p.email FROM players p JOIN player_identities i ON i.player_id = p.id",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!((method.as_str(), email.as_str()), ("email", "a@example.com"));
+}
+
+const DEVICE: &str = "a-random-device-id-1";
+
+#[tokio::test]
+async fn login_methods_are_switched_per_project() {
+    let s = Server::ready().await;
+    let (a, _) = s.project("A").await;
+    let (b, key_b) = s.project("B").await;
+    let guest = async |p: &str| {
+        let body = json!({"device_id": DEVICE});
+        s.api(Method::POST, &format!("{p}/auth/guest"), None, body).await
+    };
+    let (st, v) = guest(&a).await;
+    assert_eq!((st.as_u16(), code(&v)), (403, "method_disabled"));
+    assert_eq!(s.method(&a, "guest", json!({"enabled": true})).await.0, 200);
+    let (st, first) = guest(&a).await;
+    assert_eq!((st.as_u16(), &first["created"]), (201, &json!(true)));
+    let (st, again) = guest(&a).await;
+    assert_eq!((st.as_u16(), &again["created"]), (200, &json!(false)));
+    assert_eq!(first["player"]["id"], again["player"]["id"]);
+    // Only where it was switched on, and the device means nothing to another project.
+    assert_eq!(guest(&b).await.0, 403);
+    s.method(&b, "guest", json!({"enabled": true})).await;
+    assert_ne!(guest(&b).await.1["player"]["id"], first["player"]["id"]);
+
+    // Turning email off stops both registering and signing in.
+    s.register(&b, "a@example.com", None).await;
+    s.method(&b, "email", json!({"enabled": false})).await;
+    let (st, v) = s.login(&b, "a@example.com", PASS).await;
+    assert_eq!((st.as_u16(), code(&v)), (403, "method_disabled"));
+    let body = json!({"email": "b@example.com", "password": PASS});
+    let (st, _) = s.api(Method::POST, &format!("{b}/auth/register"), None, body).await;
+    assert_eq!(st, 403);
+    let (_, v) = s.api(Method::GET, &format!("{b}/auth/methods"), None, Value::Null).await;
+    assert_eq!(v["methods"], json!([{"method": "guest", "client_ids": []}]));
+
+    // The list tells accounts apart and filters by method.
+    let path = format!("{b}/server/players?method=guest");
+    let (_, v) = s.api(Method::GET, &path, Some(&key_b), Value::Null).await;
+    assert_eq!(v["players"].as_array().unwrap().len(), 1);
+    assert_eq!(v["players"][0]["methods"][0]["method"], "guest");
+    assert!(!v.to_string().contains(DEVICE));
+
+    // Closed registration lets known guests in, but no new ones.
+    let closed = json!({"registration_open": false});
+    s.console(Method::PATCH, &format!("/projects/{a}"), closed).await;
+    assert_eq!(guest(&a).await.0, 200);
+    let body = json!({"device_id": "another-random-device"});
+    let (st, v) = s.api(Method::POST, &format!("{a}/auth/guest"), None, body).await;
+    assert_eq!((st.as_u16(), code(&v)), (403, "registration_closed"));
+
+    for (method, body) in [
+        ("google", json!({"enabled": true})),
+        ("google", json!({"enabled": true, "client_ids": ["GOCSPX-a-secret"]})),
+        ("guest", json!({"enabled": true, "client_ids": ["x"]})),
+    ] {
+        assert_eq!(s.method(&a, method, body).await.0, 400);
+    }
+    assert_eq!(s.method(&a, "myspace", json!({"enabled": true})).await.0, 404);
+}
+
+/// Plays Google's part: publishes a key and signs tokens with it.
+struct FakeGoogle {
+    url: String,
+    key: jsonwebtoken::EncodingKey,
+}
+
+impl FakeGoogle {
+    async fn start() -> Self {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+        use rsa::{pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
+        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        let jwks = json!({"keys": [{"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "k1",
+            "n": B64.encode(key.n().to_bytes_be()), "e": B64.encode(key.e().to_bytes_be())}]});
+        let app = axum::Router::new()
+            .route("/certs", axum::routing::get(async move || axum::Json(jwks.clone())));
+        let der = key.to_pkcs1_der().unwrap();
+        let key = jsonwebtoken::EncodingKey::from_rsa_der(der.as_bytes());
+        Self { url: format!("{}/certs", listen(app).await), key }
+    }
+
+    fn token(&self, change: impl FnOnce(&mut Value)) -> String {
+        let mut claims = json!({"iss": "https://accounts.google.com", "aud": CLIENT, "sub": "g-1",
+            "email": "ana@gmail.example", "exp": chrono::Utc::now().timestamp() + 600});
+        change(&mut claims);
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some("k1".into());
+        jsonwebtoken::encode(&header, &claims, &self.key).unwrap()
+    }
+}
+
+const CLIENT: &str = "123-abc.apps.googleusercontent.com";
+
+#[tokio::test]
+async fn google_tokens_must_be_genuine_and_for_this_game() {
+    let google = FakeGoogle::start().await;
+    let s = Server::with_google(google.url.clone()).await.past_first_login().await;
+    let (p, key) = s.project("Game").await;
+    s.method(&p, "google", json!({"enabled": true, "client_ids": [CLIENT]})).await;
+    let enter = async |token: String| {
+        let body = json!({"id_token": token});
+        s.api(Method::POST, &format!("{p}/auth/google"), None, body).await
+    };
+
+    // An email account with the same address is a different player.
+    let by_email = s.register(&p, "ana@gmail.example", None).await;
+    let (st, v) = enter(google.token(|_| ())).await;
+    assert_eq!(st, 201, "{v}");
+    assert_ne!(v["player"]["id"], by_email["player"]["id"]);
+    assert_eq!(v["player"]["methods"][0]["label"], "ana@gmail.example");
+    assert!(v["player"]["email"].is_null());
+    let (st, again) = enter(google.token(|_| ())).await;
+    assert_eq!((st.as_u16(), &again["player"]["id"]), (200, &v["player"]["id"]));
+
+    let other = FakeGoogle::start().await;
+    let mut forged_header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+    forged_header.kid = Some("k1".into());
+    let hs = jsonwebtoken::encode(
+        &forged_header,
+        &json!({"iss": "https://accounts.google.com", "aud": CLIENT, "sub": "g-1", "exp": 9999999999u64}),
+        &jsonwebtoken::EncodingKey::from_secret(&[7; 64]).unwrap(),
+    )
+    .unwrap();
+    for bad in [
+        google.token(|c| c["aud"] = json!("another-game.apps.googleusercontent.com")),
+        google.token(|c| c["iss"] = json!("https://evil.example")),
+        google.token(|c| c["exp"] = json!(1_000_000_000)),
+        google.token(|c| drop(c.as_object_mut().unwrap().remove("aud"))),
+        other.token(|_| ()),
+        hs,
+        "garbage".into(),
+    ] {
+        let (st, v) = enter(bad).await;
+        assert_eq!((st.as_u16(), code(&v)), (401, "invalid_google_token"));
+    }
+
+    // Blocking works for accounts without a password, which cannot be given one here.
+    let path = format!("{p}/server/players/{}", text(&v["player"]["id"]));
+    let (st, e) = s
+        .api(Method::PUT, &format!("{path}/password"), Some(&key), json!({"password": PASS}))
+        .await;
+    assert_eq!((st.as_u16(), code(&e)), (409, "no_password"));
+    s.api(Method::PATCH, &path, Some(&key), json!({"disabled": true})).await;
+    let (st, e) = enter(google.token(|_| ())).await;
+    assert_eq!((st.as_u16(), code(&e)), (403, "account_disabled"));
+}
+
+#[tokio::test]
+async fn a_guest_can_add_an_email_and_drop_the_device() {
+    let s = Server::ready().await;
+    let (p, _) = s.project("Game").await;
+    s.method(&p, "guest", json!({"enabled": true})).await;
+    let enter = async |device: &str| {
+        s.api(Method::POST, &format!("{p}/auth/guest"), None, json!({"device_id": device})).await.1
+    };
+    let me = enter(DEVICE).await;
+    let id = &me["player"]["id"];
+    let other = enter("the-device-of-another").await;
+    s.register(&p, "taken@example.com", None).await;
+
+    let (st, v) = s.play(Method::DELETE, &p, "/auth/methods/guest", &me, Value::Null).await;
+    assert_eq!((st, code(&v)), (409, "last_method"));
+    let link = async |who: &Value, email: &str| {
+        let body = json!({"email": email, "password": PASS});
+        s.play(Method::POST, &p, "/auth/link/email", who, body).await
+    };
+    let (st, v) = link(&me, "taken@example.com").await;
+    assert_eq!((st, code(&v)), (409, "email_taken"));
+    let (st, v) = link(&me, "ana@example.com").await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["methods"].as_array().unwrap().len(), 2);
+    let (st, v) = link(&me, "second@example.com").await;
+    assert_eq!((st, code(&v)), (409, "method_linked"));
+    assert_eq!(&s.login(&p, "ana@example.com", PASS).await.1["player"]["id"], id);
+
+    // Nobody can take over a device that is already someone's.
+    let body = json!({"device_id": DEVICE});
+    s.play(
+        Method::POST,
+        &p,
+        "/auth/link/email",
+        &other,
+        json!({"email": "o@example.com", "password": PASS}),
+    )
+    .await;
+    let third = s.register(&p, "third@example.com", None).await;
+    let (st, v) = s.play(Method::POST, &p, "/auth/link/guest", &third, body).await;
+    assert_eq!((st, code(&v)), (409, "identity_taken"));
+
+    assert_eq!(s.play(Method::DELETE, &p, "/auth/methods/guest", &me, Value::Null).await.0, 200);
+    assert_ne!(&enter(DEVICE).await["player"]["id"], id);
+}
+
+#[tokio::test]
+async fn profiles_are_validated_and_show_little_to_others() {
+    let s = Server::ready().await;
+    let (p, _) = s.project("Game").await;
+    let ana = s.register(&p, "ana@example.com", Some("ana")).await;
+    let leo = s.register(&p, "leo@example.com", None).await;
+    let patch = async |who: &Value, body: Value| s.play(Method::PATCH, &p, "/me", who, body).await;
+    let body = json!({"display_name": " Ana ✨ ", "language": "es", "avatar_url": "https://a.example/x.png"});
+    let (st, v) = patch(&ana, body).await;
+    assert_eq!((st, &v["display_name"], &v["username"]), (200, &json!("Ana ✨"), &json!("ana")));
+    let (_, v) = patch(&ana, json!({"avatar_url": ""})).await;
+    assert_eq!((&v["avatar_url"], &v["language"]), (&Value::Null, &json!("es")));
+    assert_eq!(patch(&leo, json!({"username": "ANA"})).await.0, 409);
+    for bad in [
+        json!({"avatar_url": "javascript:alert(1)"}),
+        json!({"language": "<b>"}),
+        json!({"display_name": "x".repeat(51)}),
+        json!({"username": "a@b.com"}),
+    ] {
+        assert_eq!(patch(&leo, bad).await.0, 400);
+    }
+    let path = format!("/players/{}", text(&ana["player"]["id"]));
+    let (_, v) = s.play(Method::GET, &p, &path, &leo, Value::Null).await;
+    let mut fields: Vec<_> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    fields.sort();
+    assert_eq!(fields, ["avatar_url", "display_name", "id", "username"]);
+}
+
+#[tokio::test]
+async fn stored_objects_respect_owners_and_permissions() {
+    let s = Server::ready().await;
+    let (p, key) = s.project("Game").await;
+    let (q, key_q) = s.project("Other").await;
+    let ana = s.register(&p, "ana@example.com", None).await;
+    let leo = s.register(&p, "leo@example.com", None).await;
+    let ana_id = text(&ana["player"]["id"]);
+    let slot = "/storage/progress/slot1";
+    let from_ana = format!("{slot}?owner={ana_id}");
+    let put =
+        async |who: &Value, path: &str, body: Value| s.play(Method::PUT, &p, path, who, body).await;
+    let get = async |who: &Value, path: &str| s.play(Method::GET, &p, path, who, Value::Null).await;
+    let server = async |project: &str, key: &str, ops: Value| {
+        let path = format!("{project}/server/storage/batch");
+        let (st, v) = s.api(Method::POST, &path, Some(key), json!({"operations": ops})).await;
+        (st.as_u16(), v)
+    };
+
+    assert_eq!(put(&ana, slot, json!({"value": {"level": 7}})).await.0, 200);
+    assert_eq!(get(&ana, slot).await.1["value"]["level"], 7);
+    // Private by default, readable once public, never writable by others.
+    assert_eq!(get(&leo, &from_ana).await.0, 404);
+    let list = format!("/storage?owner={ana_id}");
+    assert_eq!(get(&leo, &list).await.1["objects"], json!([]));
+    put(&ana, slot, json!({"value": {"level": 8}, "read": "public"})).await;
+    assert_eq!(get(&leo, &from_ana).await.1["value"]["level"], 8);
+    // The permission stays when it is not mentioned.
+    put(&ana, slot, json!({"value": {"level": 9}})).await;
+    assert_eq!(get(&leo, "/storage?owner=*").await.1["objects"][0]["value"]["level"], 9);
+    let steal = json!({"operations": [{"op": "set", "collection": "progress", "key": "slot1",
+        "value": 0, "owner": ana_id}]});
+    let (st, v) = s.play(Method::POST, &p, "/storage/batch", &leo, steal).await;
+    assert_eq!((st, code(&v)), (403, "not_owner"));
+
+    // Coins: created by the player first, then taken over by the server.
+    put(&ana, "/storage/wallet/coins", json!({"value": 999_999})).await;
+    let coins =
+        json!({"op": "set", "collection": "wallet", "key": "coins", "value": 50, "owner": ana_id});
+    assert_eq!(server(&p, &key, json!([coins])).await.0, 200);
+    for body in [json!({"value": 1000}), json!({"value": 1000, "if_version": 0})] {
+        let (st, v) = put(&ana, "/storage/wallet/coins", body).await;
+        assert_eq!((st, code(&v)), (403, "read_only"));
+    }
+    let version = get(&ana, "/storage/wallet/coins").await.1["version"].clone();
+    let (st, _) =
+        put(&ana, "/storage/wallet/coins", json!({"value": 1, "if_version": version})).await;
+    assert_eq!(st, 403);
+    let (st, _) = s.play(Method::DELETE, &p, "/storage/wallet/coins", &ana, Value::Null).await;
+    assert_eq!(st, 403);
+    assert_eq!(get(&ana, "/storage/wallet/coins").await.1["value"], 50);
+    let (st, v) = put(&ana, "/storage/server_bans/me", json!({"value": 1})).await;
+    assert_eq!((st, code(&v)), (403, "read_only"));
+
+    // Hidden from the player altogether.
+    let secret = json!({"op": "set", "collection": "notes", "key": "k", "value": "cheater?",
+        "owner": ana_id, "read": "server"});
+    server(&p, &key, json!([secret])).await;
+    assert_eq!(get(&ana, "/storage/notes/k").await.0, 404);
+    assert!(!get(&ana, "/storage").await.1.to_string().contains("cheater"));
+    assert_eq!(get(&ana, "/storage?where=%22cheater?%22").await.1["objects"], json!([]));
+
+    // Project data: hidden until made public, and never writable from the game.
+    let shop = |read: Option<&str>| {
+        json!([{"op": "set", "collection": "shop", "key": "sword",
+        "value": {"price": 10}, "read": read}])
+    };
+    server(&p, &key, shop(None)).await;
+    assert_eq!(get(&leo, "/data/shop/sword").await.0, 404);
+    server(&p, &key, shop(Some("public"))).await;
+    assert_eq!(get(&leo, "/data/shop/sword").await.1["value"]["price"], 10);
+    assert_eq!(get(&leo, "/data?collection=shop").await.1["objects"].as_array().unwrap().len(), 1);
+    assert_eq!(put(&leo, "/data/shop/sword", json!({"value": 0})).await.0, 405);
+    assert_eq!(get(&leo, "/storage/shop/sword").await.0, 404);
+
+    // Another project's key cannot reach any of it.
+    let (st, v) = server(&q, &key_q, json!([coins])).await;
+    assert_eq!((st, code(&v)), (404, "not_found"));
+    for owner in ["", "?owner=*", &format!("?owner={ana_id}")] {
+        let path = format!("{q}/server/storage{owner}");
+        let (_, v) = s.api(Method::GET, &path, Some(&key_q), Value::Null).await;
+        assert_eq!(v["objects"], json!([]));
+    }
+    let path = format!("{q}/storage/progress/slot1?owner={ana_id}");
+    let token = text(&ana["access_token"]);
+    assert_eq!(s.api(Method::GET, &path, Some(&token), Value::Null).await.0, 401);
+
+    // Deleting the player deletes the data.
+    s.api(Method::DELETE, &format!("{p}/server/players/{ana_id}"), Some(&key), Value::Null).await;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM objects WHERE owner_id IS NOT NULL")
+        .fetch_one(&s.state.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn versions_and_batches_prevent_lost_updates() {
+    let s = Server::ready().await;
+    let (p, _) = s.project("Game").await;
+    let ana = s.register(&p, "ana@example.com", None).await;
+    let put = async |body: Value| s.play(Method::PUT, &p, "/storage/save/a", &ana, body).await;
+    let (st, v) = put(json!({"value": 1, "if_version": 0})).await;
+    assert_eq!(st, 200);
+    let first = v["version"].clone();
+    assert_eq!(code(&put(json!({"value": 2, "if_version": 0})).await.1), "version_conflict");
+    assert_eq!(put(json!({"value": 2, "if_version": first})).await.0, 200);
+    assert_eq!(put(json!({"value": 3, "if_version": first})).await.0, 409);
+    // Deleted and created again: the old version still does not match.
+    s.play(Method::DELETE, &p, "/storage/save/a", &ana, Value::Null).await;
+    put(json!({"value": 1})).await;
+    assert_eq!(put(json!({"value": 9, "if_version": first})).await.0, 409);
+
+    let batch = async |ops: Value| {
+        s.play(Method::POST, &p, "/storage/batch", &ana, json!({"operations": ops})).await
+    };
+    let set = |key: &str, value: Value| json!({"op": "set", "collection": "save", "key": key, "value": value});
+    // One bad operation undoes all of them.
+    let mut stale = set("a", json!(5));
+    stale["if_version"] = first;
+    assert_eq!(batch(json!([set("b", json!(1)), stale])).await.0, 409);
+    assert_eq!(s.play(Method::GET, &p, "/storage/save/b", &ana, Value::Null).await.0, 404);
+    let (st, v) =
+        batch(json!([set("z", json!(1)), {"op": "delete", "collection": "save", "key": "a"}]))
+            .await;
+    assert_eq!(
+        (st, &v["results"][0]["key"], &v["results"][1]["version"]),
+        (200, &json!("z"), &Value::Null)
+    );
+    assert_eq!(batch(json!([set("b", json!(1)), set("b", json!(2))])).await.0, 400);
+    for bad in [json!("x".repeat(256 * 1024)), json!("nul\u{0}")] {
+        assert_eq!(batch(json!([set("b", bad)])).await.0, 400);
+    }
+    for name in ["no/slash", "..", "", "ñ"] {
+        assert_eq!(batch(json!([set(name, json!(1))])).await.0, 400);
+    }
+
+    // Two batches over the same keys in opposite order never deadlock.
+    let (fwd, back) = (
+        json!([set("b", json!(1)), set("c", json!(1))]),
+        json!([set("c", json!(2)), set("b", json!(2))]),
+    );
+    for _ in 0..15 {
+        let (x, y) = tokio::join!(batch(fwd.clone()), batch(back.clone()));
+        assert_eq!((x.0, y.0), (200, 200));
+    }
+
+    // Search by content, and pages.
+    for i in 0..5 {
+        batch(json!([set(&format!("s{i}"), json!({"level": i % 2, "tags": ["x"]}))])).await;
+    }
+    let list = async |q: &str| {
+        s.play(Method::GET, &p, &format!("/storage?{q}"), &ana, Value::Null).await.1
+    };
+    let found = list("where=%7B%22level%22:1%7D").await;
+    assert_eq!(found["objects"].as_array().unwrap().len(), 2);
+    let one = list("collection=save&limit=6").await;
+    let two = list(&format!("collection=save&limit=6&before={}", one["next"])).await;
+    assert_eq!(
+        (one["objects"].as_array().unwrap().len(), two["objects"].as_array().unwrap().len()),
+        (6, 2)
+    );
+    assert!(two["next"].is_null());
+}
+
+#[tokio::test]
+async fn a_player_cannot_fill_the_disk() {
+    let s = Server::ready().await;
+    let (p, _) = s.project("Game").await;
+    let ana = s.register(&p, "ana@example.com", None).await;
+    for i in 0..11 {
+        let ops: Vec<_> = (0..100)
+            .map(|n| json!({"op": "set", "collection": "c", "key": format!("{i}-{n}"), "value": 1}))
+            .collect();
+        let (st, v) =
+            s.play(Method::POST, &p, "/storage/batch", &ana, json!({"operations": ops})).await;
+        assert_eq!(st, if i < 10 { 200 } else { 403 }, "{v}");
+    }
+}
+
+/// The document is written by hand, so this keeps it equal to the routes in the code.
+#[test]
+fn openapi_describes_every_route() {
+    let mut documented = Vec::new();
+    let mut path = "";
+    for line in include_str!("../openapi.yaml").lines() {
+        if line.starts_with("components:") {
+            break;
+        } else if let Some(p) = line.strip_prefix("  /") {
+            path = p.trim_end_matches(':');
+        } else if let Some(m) = line.strip_prefix("    ").and_then(|l| l.strip_suffix(':'))
+            && !m.starts_with(' ')
+        {
+            documented.push(format!("{m} /{path}"));
+        }
+    }
+    let code: String = include_str!("../src/api.rs").split_whitespace().collect();
+    let router = &code[code.find("pubfnrouter").unwrap()..code.find("asyncfnhealth").unwrap()];
+    let (server, rest) = router.split_once("letproject=").unwrap();
+    let (project, root) = rest.split_once("Router::new().route(\"/health\"").unwrap();
+    let root = format!(".route(\"/health\"{root}");
+    let mut routes = Vec::new();
+    for (prefix, part) in
+        [("/v1/{project}/server", server), ("/v1/{project}", project), ("", root.as_str())]
+    {
+        for r in part.split(".route(\"").skip(1) {
+            let (path, handlers) = r.split_once("\",").unwrap();
+            for m in ["get", "post", "put", "patch", "delete"] {
+                if handlers.starts_with(&format!("{m}(")) || handlers.contains(&format!(").{m}(")) {
+                    routes.push(format!("{m} {prefix}{path}"));
+                }
+            }
+        }
+    }
+    documented.sort();
+    routes.sort();
+    assert!(routes.len() > 30);
+    assert_eq!(documented, routes);
 }

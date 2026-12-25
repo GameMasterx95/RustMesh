@@ -1,0 +1,23 @@
+[package]
+name = "rustmesh-client"
+description = "Rust client for the RustMesh game backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository = "https://github.com/GameMasterx95/RustMesh"
+
+[dependencies]
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+uuid.workspace = true
+
+[dev-dependencies]
+rustmesh-core.workspace = true
+rustmesh-server = { path = "../../../crates/rustmesh-server" }
+axum.workspace = true
+sqlx.workspace = true

@@ -15,12 +15,28 @@ export type Project = {
 };
 export type Player = {
   id: string;
-  email: string;
+  email: string | null;
   username: string | null;
+  display_name: string | null;
+  methods: { method: MethodName; label: string | null; linked_at: string }[];
   disabled: boolean;
   created_at: string;
   last_login_at: string | null;
 };
+export type MethodName = "email" | "google" | "guest";
+export type LoginMethod = { method: MethodName; enabled: boolean; client_ids: string[] };
+export type Access = "owner" | "public" | "server";
+export type StoredObject = {
+  collection: string;
+  key: string;
+  owner: string | null;
+  value: unknown;
+  read: Access;
+  write: Access;
+  version: number;
+  updated_at: string;
+};
+export type ObjectPage = { objects: StoredObject[]; next: number | null };
 export type PlayerPage = { players: Player[]; next: string | null };
 export type AuditEntry = {
   id: number;

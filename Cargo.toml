@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "clients/rust/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
@@ -31,7 +31,7 @@ tokio = { version = "1.55", features = ["macros", "rt-multi-thread", "net", "sig
 tower-http = { version = "0.7", features = ["trace", "limit", "compression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1", features = ["v7", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
 [profile.release]
 lto = "thin"
@@ -41,4 +41,6 @@ strip = true
 [profile.dev.package.argon2]
 opt-level = 3
 [profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.num-bigint-dig]
 opt-level = 3

@@ -59,7 +59,7 @@ It prints a new password and closes every console session.
 
 ## Backups
 
-Projects and players live in PostgreSQL:
+Projects, players and saved data live in PostgreSQL:
 
 ```bash
 docker compose exec -T postgres pg_dump -U rustmesh -Fc rustmesh > rustmesh.dump

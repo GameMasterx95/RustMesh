@@ -1,7 +1,7 @@
 //! The administration console: its private API and the embedded web app.
 use crate::{
     AppState,
-    api::{ListQuery, NewPassword, PatchPlayer},
+    api::{Batch, ListQuery, NewPassword, ObjectsQuery, PatchPlayer, find_objects},
     http::{ApiError, ApiResult, Body, ClientIp, Params, Search},
 };
 use axum::{
@@ -19,8 +19,10 @@ use rustmesh_core::{
     admins::{self, Admin},
     audit,
     limiter::Limit,
+    methods::{self, Method as LoginMethod},
     players::{self, Player},
     projects::{self, Project},
+    storage::{self, Caller, Op, Scope},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,6 +46,10 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{project}/players", get(list_players).post(create_player))
         .route("/projects/{project}/players/{player}", put(patch_player).delete(delete_player))
         .route("/projects/{project}/players/{player}/password", put(set_player_password))
+        .route("/projects/{project}/login", get(list_methods))
+        .route("/projects/{project}/login/{method}", put(set_method))
+        .route("/projects/{project}/storage", get(list_objects).post(write_objects))
+        .route("/projects/{project}/collections", get(list_collections))
         .route("/audit", get(list_audit))
         .route_layer(middleware::from_fn(require_changed_password));
     let signed_in = Router::new()
@@ -358,7 +364,10 @@ async fn list_players(
 ) -> ApiResult<Json<players::Page>> {
     let id = ProjectId::parse(&id)?;
     let limit = q.limit.unwrap_or(25);
-    Ok(Json(players::list(&s.db, &id, q.search.as_deref(), q.before, limit).await?))
+    Ok(Json(
+        players::list(&s.db, &id, q.search.as_deref(), q.method.as_deref(), q.before, limit)
+            .await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -422,6 +431,76 @@ async fn delete_player(
     let target = player.to_string();
     audit::record(&s.db, &admin.username, "player.delete", Some(&id), Some(&target), &ip).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// Login methods and data -----------------------------------------------------------
+
+async fn list_methods(
+    State(s): State<AppState>,
+    Params(id): Params<String>,
+) -> ApiResult<Json<Vec<LoginMethod>>> {
+    Ok(Json(methods::list(&s.db, &ProjectId::parse(&id)?).await?))
+}
+
+#[derive(Deserialize)]
+struct SetMethod {
+    enabled: bool,
+    #[serde(default)]
+    client_ids: Vec<String>,
+}
+
+async fn set_method(
+    State(s): State<AppState>,
+    Extension(admin): Extension<Admin>,
+    Params((id, method)): Params<(String, String)>,
+    ClientIp(ip): ClientIp,
+    Body(b): Body<SetMethod>,
+) -> ApiResult<Json<Vec<LoginMethod>>> {
+    let id = ProjectId::parse(&id)?;
+    let list = methods::set(&s.db, &id, &method, b.enabled, &b.client_ids).await?;
+    let target = format!("{method}: {}", if b.enabled { "on" } else { "off" });
+    audit::record(&s.db, &admin.username, "project.login", Some(&id), Some(&target), &ip).await?;
+    Ok(Json(list))
+}
+
+async fn list_objects(
+    State(s): State<AppState>,
+    Params(id): Params<String>,
+    Search(q): Search<ObjectsQuery>,
+) -> ApiResult<Json<storage::Page>> {
+    find_objects(&s, &ProjectId::parse(&id)?, Caller::Server, Scope::Project, q).await
+}
+
+async fn write_objects(
+    State(s): State<AppState>,
+    Extension(admin): Extension<Admin>,
+    Params(id): Params<String>,
+    ClientIp(ip): ClientIp,
+    Body(b): Body<Batch>,
+) -> ApiResult<Json<Value>> {
+    let id = ProjectId::parse(&id)?;
+    let deletes = b.operations.iter().any(|o| matches!(o, Op::Delete { .. }));
+    let action = if deletes { "data.delete" } else { "data.save" };
+    let results = storage::apply(&s.db, &id, Caller::Server, b.operations).await?;
+    let target = match results.as_slice() {
+        [one] => format!("{}/{}", one.collection, one.key),
+        many => format!("{} objects", many.len()),
+    };
+    audit::record(&s.db, &admin.username, action, Some(&id), Some(&target), &ip).await?;
+    Ok(Json(json!({ "results": results })))
+}
+
+#[derive(Deserialize)]
+struct CollectionsQuery {
+    owner: Option<Uuid>,
+}
+
+async fn list_collections(
+    State(s): State<AppState>,
+    Params(id): Params<String>,
+    Search(q): Search<CollectionsQuery>,
+) -> ApiResult<Json<Vec<storage::Collection>>> {
+    Ok(Json(storage::collections(&s.db, &ProjectId::parse(&id)?, q.owner).await?))
 }
 
 #[derive(Deserialize)]

@@ -1,0 +1,190 @@
+// Runs the client against a real server. Needs compose.test.yml up and a built server:
+// scripts/test.sh takes care of both.
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, expect, test } from "vitest";
+import { type KeyValueStore, RustMesh, RustMeshError } from "../src/index";
+
+const root = join(import.meta.dirname, "../../..");
+const PASSWORD = "a-good-password";
+let server: ChildProcess;
+let url: string;
+let consoleUrl: string;
+let cookie = "";
+let project: string;
+let secret: string;
+
+const freePort = () =>
+  new Promise<number>((done) => {
+    const s = createServer().listen(0, "127.0.0.1", () => {
+      const { port } = s.address() as { port: number };
+      s.close(() => done(port));
+    });
+  });
+
+async function admin(method: string, path: string, body: unknown) {
+  const res = await fetch(`${consoleUrl}/api${path}`, {
+    method,
+    headers: { "x-rustmesh-console": "1", "content-type": "application/json", cookie },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`${path}: ${res.status} ${await res.text()}`);
+  cookie = res.headers.get("set-cookie")?.split(";")[0] ?? cookie;
+  return res.json();
+}
+
+beforeAll(async () => {
+  const db = `js${Date.now()}`;
+  const compose = ["compose", "-f", join(root, "compose.test.yml"), "exec", "-T", "postgres"];
+  execFileSync("docker", [...compose, "createdb", "-U", "postgres", db]);
+  const [api, web] = [await freePort(), await freePort()];
+  url = `http://127.0.0.1:${api}`;
+  consoleUrl = `http://127.0.0.1:${web}`;
+  server = spawn(join(root, "target/debug/rustmesh"), ["serve"], {
+    env: {
+      DATABASE_URL: `postgres://postgres:test@127.0.0.1:55432/${db}`,
+      VALKEY_URL: "redis://127.0.0.1:56379/1",
+      RUSTMESH_API_ADDR: `127.0.0.1:${api}`,
+      RUSTMESH_CONSOLE_ADDR: `127.0.0.1:${web}`,
+      RUSTMESH_DATA_DIR: mkdtempSync(join(tmpdir(), "rustmesh-js-")),
+      RUSTMESH_ADMIN_PASSWORD: PASSWORD,
+    },
+    stdio: "inherit",
+  });
+  for (let i = 0; ; i++) {
+    if (await fetch(`${url}/health`).then((r) => r.ok, () => false)) break;
+    if (i > 100) throw new Error("the server did not start");
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  await admin("POST", "/login", { username: "admin", password: PASSWORD });
+  const made = await admin("POST", "/projects", { name: "SDK" });
+  project = made.project.id;
+  secret = made.private_key;
+  await admin("PUT", `/projects/${project}/login/guest`, { enabled: true });
+}, 30_000);
+afterAll(() => void server?.kill());
+
+class Store implements KeyValueStore {
+  map = new Map<string, string>();
+  getItem = (k: string) => this.map.get(k) ?? null;
+  setItem = (k: string, v: string) => void this.map.set(k, v);
+  removeItem = (k: string) => void this.map.delete(k);
+  /** Edits the saved session, to simulate time passing or a bad clock. */
+  session(change: (s: { access: string; refresh: string; expires: number }) => void) {
+    const key = [...this.map.keys()].find((k) => k.endsWith(".session"))!;
+    const s = JSON.parse(this.map.get(key)!);
+    change(s);
+    this.map.set(key, JSON.stringify(s));
+  }
+}
+const client = (store: KeyValueStore = new Store()) => new RustMesh({ url: `${url}/`, project, store });
+const fails = (code: string) => expect.objectContaining({ name: "RustMeshError", code });
+
+test("registers, saves progress and finds it from another device", async () => {
+  const phone = client();
+  const { player, created } = await phone.auth.register({ email: "ana@example.com", username: "ana", password: PASSWORD });
+  expect([player.username, created]).toEqual(["ana", true]);
+  await phone.storage.set("progress", "slot1", { level: 7, hp: 80 });
+
+  const laptop = client();
+  await laptop.auth.login({ login: "ANA", password: PASSWORD });
+  const slot = await laptop.storage.get<{ level: number }>("progress", "slot1");
+  expect(slot?.value.level).toBe(7);
+
+  // Both devices save: the second one learns that it would overwrite.
+  await phone.storage.set("progress", "slot1", { level: 8 }, { ifVersion: slot!.version });
+  await expect(
+    laptop.storage.set("progress", "slot1", { level: 1 }, { ifVersion: slot!.version }),
+  ).rejects.toEqual(fails("version_conflict"));
+});
+
+test("a saved session survives a restart and renews itself once", async () => {
+  const store = new Store();
+  await client(store).auth.guest();
+  const game = client(store);
+  expect(await game.auth.isSignedIn()).toBe(true);
+  store.session((s) => (s.expires = 0));
+  const before = store.map.get(`rustmesh.${project}.session`);
+  // Many requests at once with an expired token must cause a single renewal.
+  const all = await Promise.all(Array.from({ length: 10 }, () => game.players.me()));
+  expect(new Set(all.map((p) => p.id)).size).toBe(1);
+  expect(store.map.get(`rustmesh.${project}.session`)).not.toBe(before);
+  // The clock says it is valid, the server says it is not.
+  store.session((s) => (s.access = `${s.access}x`));
+  await game.players.me();
+});
+
+test("tells the game when the session is gone", async () => {
+  const store = new Store();
+  const game = client(store);
+  await game.auth.guest();
+  const other = client(store);
+  await other.auth.logout({ everywhere: true });
+  await expect(game.players.me()).rejects.toEqual(fails("not_signed_in"));
+
+  await game.auth.guest();
+  let told = 0;
+  game.onSignedOut = () => told++;
+  const copy = new Store();
+  copy.map = new Map(store.map);
+  await client(copy).auth.logout({ everywhere: true });
+  await expect(game.players.me()).rejects.toEqual(fails("invalid_token"));
+  expect([told, await game.auth.isSignedIn()]).toEqual([1, false]);
+  await game.auth.logout();
+});
+
+test("the same device is the same guest, who can become a full account", async () => {
+  const store = new Store();
+  const game = client(store);
+  const first = await game.auth.guest();
+  await game.auth.logout();
+  const second = await game.auth.guest();
+  expect([second.player.id, second.created]).toEqual([first.player.id, false]);
+  await expect(game.auth.unlink("guest")).rejects.toEqual(fails("last_method"));
+  const player = await game.auth.linkEmail({ email: "guest@example.com", password: PASSWORD });
+  expect(player.methods.map((m) => m.method)).toEqual(["guest", "email"]);
+  const laptop = client();
+  expect((await laptop.auth.login({ login: "guest@example.com", password: PASSWORD })).player.id).toBe(first.player.id);
+  await laptop.players.update({ display_name: "Ana" });
+  expect((await game.players.get(first.player.id)).display_name).toBe("Ana");
+});
+
+test("lists, searches, batches and reads project data", async () => {
+  const game = client();
+  const { player } = await game.auth.guest();
+  await game.storage.batch([
+    { op: "set", collection: "maps", key: "a", value: { stars: 3 }, read: "public" },
+    { op: "set", collection: "maps", key: "b", value: { stars: 1 } },
+  ]);
+  const three = await game.storage.list<{ stars: number }>({ collection: "maps", where: { stars: 3 } });
+  expect(three.objects.map((o) => o.key)).toEqual(["a"]);
+  const friend = client();
+  await friend.auth.guest();
+  expect((await friend.storage.list({ owner: player.id })).objects).toHaveLength(1);
+  expect(await friend.storage.get("maps", "b", player.id)).toBeNull();
+  await game.storage.delete("maps", "a");
+  expect(await game.storage.get("maps", "a")).toBeNull();
+
+  const shop = { op: "set", collection: "shop", key: "sword", value: { price: 10 }, read: "public" };
+  const res = await fetch(`${url}/v1/${project}/server/storage/batch`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" },
+    body: JSON.stringify({ operations: [shop] }),
+  });
+  // A backend written in Node must not be mistaken for a browser.
+  expect(res.status).toBe(200);
+  expect((await game.data.get<{ price: number }>("shop", "sword"))?.value.price).toBe(10);
+  expect((await game.data.list({ collection: "shop" })).objects).toHaveLength(1);
+});
+
+test("explains mistakes", async () => {
+  await expect(client().storage.get("..", "me")).rejects.toEqual(fails("invalid_name"));
+  expect(() => new RustMesh({ url, project: "sk_secret" })).toThrow(TypeError);
+  await expect(client().players.me()).rejects.toEqual(fails("not_signed_in"));
+  const nowhere = new RustMesh({ url: "http://127.0.0.1:9", project, store: new Store() });
+  await expect(nowhere.auth.guest()).rejects.toBeInstanceOf(RustMeshError);
+  expect((await client().auth.methods()).methods.map((m) => m.method)).toEqual(["email", "guest"]);
+});

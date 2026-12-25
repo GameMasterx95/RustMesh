@@ -113,6 +113,7 @@ export function Dialog({
   onClose,
   children,
   locked,
+  wide,
 }: {
   title: string;
   lead?: string;
@@ -120,6 +121,7 @@ export function Dialog({
   children: ReactNode;
   /** Escape does not close it: used when closing would lose something. */
   locked?: boolean;
+  wide?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const id = useId();
@@ -136,7 +138,7 @@ export function Dialog({
         e.preventDefault();
         if (!locked) onClose();
       }}
-      className="w-[min(30rem,calc(100vw-2rem))] rounded-lg bg-panel p-6 text-ink shadow-2xl"
+      className={`${wide ? "w-[min(46rem,calc(100vw-2rem))]" : "w-[min(30rem,calc(100vw-2rem))]"} rounded-lg bg-panel p-6 text-ink shadow-2xl`}
     >
       <h2 id={id} className="text-xl font-semibold break-words">{title}</h2>
       {lead && <p className="mt-1.5 text-soft">{lead}</p>}

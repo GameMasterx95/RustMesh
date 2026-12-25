@@ -1,14 +1,25 @@
 import { keepPreviousData, useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { type Player, type PlayerPage, call } from "../api";
+import { useNavigate } from "react-router";
+import { type MethodName, type Player, type PlayerPage, call } from "../api";
 import { errorText, when } from "../i18n";
+import { MethodTag } from "./login";
 import { Button, Dialog, Empty, Field, Form, Loadable, copyText, inputClass, useToast } from "../ui";
+
+/** The best name we have for people: many players have no email. */
+export function playerName(p: Player, guest: string): string {
+  const label = p.methods.find((m) => m.label)?.label;
+  return p.email ?? label ?? p.username ?? p.display_name ?? `${guest} ${p.id.slice(-6)}`;
+}
 
 export function Players({ project }: { project: string }) {
   const { t } = useTranslation();
   const client = useQueryClient();
   const toast = useToast();
+  const navigate = useNavigate();
+  const [method, setMethod] = useState<MethodName | "">("");
+  const nameOf = (p: Player) => playerName(p, t("players.guestAccount"));
   const [typed, setTyped] = useState("");
   const [search, setSearch] = useState("");
   const [adding, setAdding] = useState(false);
@@ -21,11 +32,12 @@ export function Players({ project }: { project: string }) {
 
   const path = `/projects/${project}/players`;
   const query = useInfiniteQuery({
-    queryKey: ["players", project, search],
+    queryKey: ["players", project, search, method],
     initialPageParam: "",
     queryFn: ({ pageParam }) => {
       const q = new URLSearchParams();
       if (search) q.set("search", search);
+      if (method) q.set("method", method);
       if (pageParam) q.set("before", pageParam);
       return call<PlayerPage>("GET", `${path}?${q}`);
     },
@@ -63,14 +75,25 @@ export function Players({ project }: { project: string }) {
           placeholder={t("players.search")}
           className={`${inputClass} flex-1 basis-60 bg-panel`}
         />
+        <select
+          value={method}
+          onChange={(e) => setMethod(e.target.value as MethodName | "")}
+          aria-label={t("players.method")}
+          className="min-h-10 rounded-md border border-line bg-panel px-3"
+        >
+          <option value="">{t("players.allMethods")}</option>
+          {(["email", "google", "guest"] as const).map((m) => (
+            <option key={m} value={m}>{t(`login_tab.${m}`)}</option>
+          ))}
+        </select>
         {add}
       </div>
       <Loadable query={query}>
         {({ pages }) => {
           const rows = pages.flatMap((p) => p.players);
           if (!rows.length) {
-            return search ? (
-              <Empty title={t("players.none", { search })} />
+            return search || method ? (
+              <Empty title={search ? t("players.none", { search }) : t("data.none")} />
             ) : (
               <Empty title={t("players.empty")} lead={t("players.emptyLead")} />
             );
@@ -78,11 +101,12 @@ export function Players({ project }: { project: string }) {
           return (
             <>
               <div className="overflow-x-auto rounded-lg border border-line bg-panel">
-                <table className="w-full min-w-[50rem] text-left">
+                <table className="w-full min-w-[58rem] text-left">
                   <thead className="border-b border-line text-sm text-soft">
                     <tr>
-                      <th className={cell}>{t("players.email")}</th>
+                      <th className={cell}>{t("players.account")}</th>
                       <th className={cell}>{t("players.username")}</th>
+                      <th className={cell}>{t("players.method")}</th>
                       <th className={cell}>{t("players.status")}</th>
                       <th className={cell}>{t("players.created")}</th>
                       <th className={cell}>{t("players.lastLogin")}</th>
@@ -92,22 +116,28 @@ export function Players({ project }: { project: string }) {
                   <tbody className="divide-y divide-line">
                     {rows.map((p) => (
                       <tr key={p.id}>
-                        <td className={`${cell} font-medium break-all`}>{p.email}</td>
+                        <td title={nameOf(p)} className={`${cell} max-w-72 truncate font-medium`}>{nameOf(p)}</td>
                         <td className={cell}>{p.username ?? <span className="text-soft">–</span>}</td>
+                        <td className={cell}>
+                          <span className="flex gap-1.5">
+                            {p.methods.map((m) => <MethodTag key={m.method} method={m.method} label={m.label} />)}
+                          </span>
+                        </td>
                         <td className={cell}>
                           <span className={`rounded px-2 py-0.5 text-sm ${p.disabled ? "bg-rust-wash text-rust" : "bg-accent-wash text-accent"}`}>
                             {t(p.disabled ? "players.disabled" : "players.active")}
                           </span>
                         </td>
-                        <td className={`${cell} text-sm whitespace-nowrap tabular-nums text-soft`}>{when(p.created_at)}</td>
+                        <td className={`${cell} text-sm whitespace-nowrap tabular-nums text-soft`}>{when(p.created_at, "day")}</td>
                         <td className={`${cell} text-sm whitespace-nowrap tabular-nums text-soft`}>{when(p.last_login_at)}</td>
                         <td className="px-2 text-right">
                           <select
                             value=""
-                            aria-label={t("players.actions", { email: p.email })}
+                            aria-label={t("players.actions", { email: nameOf(p) })}
                             onChange={(e) => {
                               const action = e.target.value;
                               if (action === "copy") void copyText(p.id, e.target).then(() => toast(t("common.copied")));
+                              if (action === "data") void navigate(`/projects/${project}/data?player=${p.id}`);
                               if (action === "toggle") void toggle(p);
                               if (action === "reset") setResetting(p);
                               if (action === "delete") setDeleting(p);
@@ -115,8 +145,9 @@ export function Players({ project }: { project: string }) {
                             className="min-h-10 w-12 appearance-none rounded-md bg-transparent text-center text-xl text-soft hover:bg-sunken hover:text-ink"
                           >
                             <option value="" hidden>⋯</option>
+                            <option value="data" className="bg-panel text-base text-ink">{t("players.viewData")}</option>
                             <option value="copy" className="bg-panel text-base text-ink">{t("players.copyId")}</option>
-                            <option value="reset" className="bg-panel text-base text-ink">{t("players.reset")}</option>
+                            {p.email && <option value="reset" className="bg-panel text-base text-ink">{t("players.reset")}</option>}
                             <option value="toggle" className="bg-panel text-base text-ink">{t(p.disabled ? "players.enable" : "players.disable")}</option>
                             <option value="delete" className="bg-panel text-base text-ink">{t("players.delete")}</option>
                           </select>
@@ -154,7 +185,7 @@ export function Players({ project }: { project: string }) {
         </Dialog>
       )}
       {resetting && (
-        <Dialog title={t("players.resetTitle", { email: resetting.email })} lead={t("players.resetLead")} onClose={() => setResetting(undefined)}>
+        <Dialog title={t("players.resetTitle", { email: nameOf(resetting) })} lead={t("players.resetLead")} onClose={() => setResetting(undefined)}>
           <Form
             submit={t("players.reset")}
             onCancel={() => setResetting(undefined)}
@@ -169,7 +200,7 @@ export function Players({ project }: { project: string }) {
         </Dialog>
       )}
       {deleting && (
-        <Dialog title={t("players.deleteTitle", { email: deleting.email })} lead={t("players.deleteLead")} onClose={() => setDeleting(undefined)}>
+        <Dialog title={t("players.deleteTitle", { email: nameOf(deleting) })} lead={t("players.deleteLead")} onClose={() => setDeleting(undefined)}>
           <Form
             submit={t("players.deleteDo")}
             tone="danger"

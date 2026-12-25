@@ -1,6 +1,7 @@
 pub mod api;
 pub mod config;
 pub mod console;
+pub mod google;
 pub mod http;
 
 use config::Config;
@@ -14,6 +15,7 @@ pub struct AppState {
     pub db: PgPool,
     pub limiter: Limiter,
     pub signer: Arc<Signer>,
+    pub google: Arc<google::Google>,
     pub trust_proxy: bool,
     pub public_url: Option<String>,
 }
@@ -30,8 +32,16 @@ impl AppState {
             .map_err(|e| Error::Internal(format!("{}: {e}", c.data_dir.display())))?;
         let signer = Arc::new(Signer::load_or_create(&c.data_dir.join("signing.key"))?);
         let set = |v: &Option<String>| v.clone().filter(|v| !v.is_empty());
+        let google = Arc::new(google::Google::new(c.google_certs_url.clone())?);
         admins::seed(&db, set(&c.admin_user).as_deref(), set(&c.admin_password).as_deref()).await?;
-        Ok(Self { db, limiter, signer, trust_proxy: c.trust_proxy, public_url: set(&c.public_url) })
+        Ok(Self {
+            db,
+            limiter,
+            signer,
+            google,
+            trust_proxy: c.trust_proxy,
+            public_url: set(&c.public_url),
+        })
     }
 }
 
