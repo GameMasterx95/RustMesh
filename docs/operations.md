@@ -28,6 +28,9 @@ console.example.com {
 }
 ```
 
+Caddy passes WebSockets, which rooms use, without further settings. In nginx, add the
+`Upgrade` and `Connection` headers for `/v1/`.
+
 Then set these, so that nobody can go around the proxy:
 
 ```
@@ -78,12 +81,22 @@ lost, access tokens stop working and games get new ones with their refresh token
 
 ## Updating
 
-Make a backup, then:
+Updating ends the matches in progress, because rooms live in memory. Make a backup, then:
 
 ```bash
 git pull
 ./install.sh
 ```
+
+## Dashboard
+
+The console opens on it. Figures refresh every two seconds and cover the last five minutes.
+They are kept in memory, so they start again with the server.
+
+- **Processor** and **Memory** are those of the whole machine, with RustMesh's part beside them.
+- **Network** is RustMesh's own traffic with the outside, without the private network to its
+  databases. If you run RustMesh without Docker, it is the traffic of the whole machine.
+- **Disk** is the one that holds RustMesh's data volume.
 
 ## Health
 

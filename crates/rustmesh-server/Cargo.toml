@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 rustmesh-core.workspace = true
+rustmesh-realtime.workspace = true
 axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
@@ -20,6 +21,7 @@ redis.workspace = true
 reqwest.workspace = true
 mime_guess.workspace = true
 rust-embed.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
@@ -30,5 +32,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite.workspace = true
 rsa = "0.9"
 base64.workspace = true

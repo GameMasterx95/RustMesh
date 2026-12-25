@@ -41,11 +41,13 @@ async fn serve(config: Config) -> Result<(), Box<dyn Error>> {
     let console = TcpListener::bind(config.console_addr).await?;
     tracing::info!("game API on {}, console on {}", config.api_addr, config.console_addr);
 
+    let rooms = state.rooms.clone();
     let (stop, stopped) = watch::channel(());
     tokio::spawn(async move {
         let mut term = signal(SignalKind::terminate()).expect("signal handler");
         tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
         tracing::info!("shutting down");
+        rooms.close_all();
         drop(stop);
     });
     let console_router = console::router(state.clone()).layer(CompressionLayer::new());

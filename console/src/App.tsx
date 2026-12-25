@@ -5,6 +5,7 @@ import { ApiError, type Me, call } from "./api";
 import { languages, setLanguage } from "./i18n";
 import { AccountPage, FirstPassword, Login } from "./pages/account";
 import { ActivityPage } from "./pages/activity";
+import { DashboardPage } from "./pages/dashboard";
 import { ProjectPage } from "./pages/project";
 import { ProjectsPage } from "./pages/projects";
 import { toggleTheme } from "./theme";
@@ -78,13 +79,27 @@ function Shell({ me }: { me: Me }) {
           <p className="flex items-center gap-2.5 text-lg font-semibold tracking-tight">
             <img src="/mark.svg" alt="" className="size-7" /> RustMesh
           </p>
-          <div className="lg:hidden"><Preferences /></div>
+          <div className="flex items-center lg:hidden">
+            <Preferences />
+            <button
+              type="button"
+              onClick={signOut}
+              aria-label={t("nav.signOut")}
+              title={t("nav.signOut")}
+              className="grid size-10 place-items-center rounded-md text-soft hover:bg-sunken hover:text-ink"
+            >
+              <svg viewBox="0 0 20 20" className="size-5" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
+                <path d="M8 3H4v14h4M8 10h9M13.5 6.5 17 10l-3.5 3.5" />
+              </svg>
+            </button>
+          </div>
         </div>
         <nav className="flex overflow-x-auto p-2 max-sm:text-sm lg:gap-1 lg:mt-6 lg:flex-1 lg:flex-col lg:p-0">
+          <NavLink to="/dashboard" className={link}>{t("nav.dashboard")}</NavLink>
           <NavLink to="/projects" className={link}>{t("nav.projects")}</NavLink>
           <NavLink to="/activity" className={link}>{t("nav.activity")}</NavLink>
           <NavLink to="/account" className={link}>{t("nav.account")}</NavLink>
-          <button type="button" onClick={signOut} className={`${link({ isActive: false })} lg:mt-auto`}>
+          <button type="button" onClick={signOut} className={`${link({ isActive: false })} max-lg:hidden lg:mt-auto`}>
             {t("nav.signOut")}
           </button>
         </nav>
@@ -95,11 +110,12 @@ function Shell({ me }: { me: Me }) {
       </aside>
       <main className="mx-auto w-full max-w-6xl min-w-0 px-4 py-7 sm:px-8 lg:py-10">
         <Routes>
+          <Route path="/dashboard" element={<DashboardPage me={me} />} />
           <Route path="/projects" element={<ProjectsPage />} />
           <Route path="/projects/:id/:tab?" element={<ProjectPage me={me} />} />
           <Route path="/activity" element={<ActivityPage />} />
           <Route path="/account" element={<AccountPage me={me} />} />
-          <Route path="*" element={<Navigate to="/projects" replace />} />
+          <Route path="*" element={<Navigate to="/dashboard" replace />} />
         </Routes>
       </main>
     </div>

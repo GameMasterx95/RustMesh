@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate } from "react-router";
-import { type Project, call } from "../api";
+import { type Online, type Project, call } from "../api";
 import { errorText } from "../i18n";
 import { Button, CopyBox, Dialog, Empty, Field, Form, Loadable, Notice, PageHead, ProjectImage, useToast } from "../ui";
 
@@ -29,6 +29,7 @@ export function ProjectsPage() {
   const [creating, setCreating] = useState(false);
   const [created, setCreated] = useState<{ project: Project; private_key: string }>();
   const query = useQuery({ queryKey: ["projects"], queryFn: () => call<Project[]>("GET", "/projects") });
+  const online = useQuery({ queryKey: ["online"], queryFn: () => call<Online>("GET", "/online"), refetchInterval: 5000 });
   const button = <Button tone="main" onClick={() => setCreating(true)}>{t("projects.new")}</Button>;
   return (
     <>
@@ -45,7 +46,12 @@ export function ProjectsPage() {
                     <ProjectImage project={p} className="size-16 shrink-0 rounded-md text-2xl" />
                     <span className="min-w-0">
                       <span className="block truncate text-lg font-semibold">{p.name}</span>
-                      <span className="text-soft">{t("projects.players", { count: p.player_count })}</span>
+                      <span className="text-soft">
+                        {t("projects.players", { count: p.player_count })}
+                        {!!online.data?.[p.id]?.players && (
+                          <span className="text-accent"> · {t("projects.online", { count: online.data[p.id]!.players })}</span>
+                        )}
+                      </span>
                     </span>
                   </Link>
                 </li>

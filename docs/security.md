@@ -35,6 +35,14 @@ never be there. RustMesh stores only a hash of it and cannot show it again.
 - Private objects, and those hidden from players, look the same as missing ones.
 - A player can keep up to 1000 objects of 256 KB each.
 
+## Rooms
+
+- Entering needs a signed ticket, for one player and one room, that works once in 30 seconds.
+- The server writes who sent each message, and limits how much each player can send. A slow
+  connection is cut before it delays the others.
+- Joins are limited per player, which stops the guessing of codes and passwords.
+- The host is a player's device. Do not trust it with [anything of value](rooms.md#the-host).
+
 ## Server
 
 - The console has its own port, so you can keep it off the internet.

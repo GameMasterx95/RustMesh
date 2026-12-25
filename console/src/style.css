@@ -16,6 +16,9 @@
   --accent-wash: #dcefeb;
   --rust: #a8401a;
   --rust-wash: #fae8e0;
+  /* Chart series, checked for color blindness and contrast on --panel. */
+  --series-1: #008f6f;
+  --series-2: #7a4fd0;
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -30,6 +33,8 @@
   --accent-wash: #17352f;
   --rust: #f0906a;
   --rust-wash: #3a2018;
+  --series-1: #2a9d8c;
+  --series-2: #a07ef0;
 }
 @theme inline {
   --font-sans: "Archivo Variable", system-ui, sans-serif;

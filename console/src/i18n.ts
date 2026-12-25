@@ -34,3 +34,22 @@ export function when(date: string | null, style: "minute" | "day" = "minute"): s
     timeStyle: style === "minute" ? "short" : undefined,
   }).format(new Date(date));
 }
+
+export const number = (n: number, digits = 0) =>
+  new Intl.NumberFormat(i18n.language, { maximumFractionDigits: digits }).format(n);
+
+/** Powers of 1000, like disks and network speeds are sold. */
+export function bytes(n: number, perSecond = false): string {
+  const units = ["B", "kB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 999.5 && i < units.length - 1) {
+    n /= 1000;
+    i++;
+  }
+  return `${number(n, n < 10 && i > 0 ? 1 : 0)} ${units[i]}${perSecond ? "/s" : ""}`;
+}
+
+export function duration(seconds: number): string {
+  const [d, h, m] = [Math.floor(seconds / 86400), Math.floor(seconds / 3600) % 24, Math.floor(seconds / 60) % 60];
+  return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min`;
+}

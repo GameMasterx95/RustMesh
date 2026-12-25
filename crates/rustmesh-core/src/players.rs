@@ -542,6 +542,15 @@ pub async fn authenticate(
     Ok((player, claims.sid))
 }
 
+pub async fn session_open(db: &PgPool, project: &ProjectId, session: Uuid) -> Result<bool> {
+    Ok(sqlx::query("SELECT 1 FROM player_sessions WHERE project_id = $1 AND id = $2")
+        .bind(project)
+        .bind(session)
+        .fetch_optional(db)
+        .await?
+        .is_some())
+}
+
 /// Closes one session, or all of the player's when `session` is `None`.
 pub async fn logout(
     db: &PgPool,

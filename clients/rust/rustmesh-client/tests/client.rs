@@ -115,3 +115,89 @@ async fn sessions_are_restored_and_renewed_once() {
     assert!(again.me().await.is_err());
     again.logout(false).await.unwrap();
 }
+
+/// A line to the server that can be cut.
+async fn tunnel(url: &str) -> (String, tokio::sync::watch::Sender<u32>) {
+    let target = url.trim_start_matches("http://").to_owned();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", l.local_addr().unwrap());
+    let (cut, cuts) = tokio::sync::watch::channel(0);
+    tokio::spawn(async move {
+        while let Ok((mut from, _)) = l.accept().await {
+            let (mut cuts, target) = (cuts.clone(), target.clone());
+            cuts.mark_unchanged();
+            tokio::spawn(async move {
+                let mut to = tokio::net::TcpStream::connect(target).await.unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut from, &mut to) => {}
+                    _ = cuts.changed() => {}
+                }
+            });
+        }
+    });
+    (address, cut)
+}
+
+async fn until(room: &mut Room, wanted: impl Fn(&Event) -> bool) -> Event {
+    let wait = async {
+        loop {
+            let e = room.next().await.expect("room still open");
+            if wanted(&e) {
+                return e;
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), wait).await.expect("event within 5 s")
+}
+
+#[tokio::test]
+async fn rooms_talk_and_reconnect() {
+    let (url, project, _) = server().await;
+    let (line, cut) = tunnel(&url).await;
+    let ana = RustMesh::new(&url, &project).unwrap();
+    let leo = RustMesh::new(&line, &project).unwrap();
+    ana.login_guest(&new_device_id()).await.unwrap();
+    leo.login_guest(&new_device_id()).await.unwrap();
+
+    let metadata = json!({"map": "ice"});
+    let new = NewRoom {
+        name: Some("Duel".into()),
+        max_players: 2,
+        metadata: metadata.clone(),
+        ..Default::default()
+    };
+    let mut a = ana.create_room(&new).await.unwrap();
+    assert!(a.is_host());
+    let found = leo.list_rooms(Some(&metadata)).await.unwrap();
+    assert_eq!((found.len(), found[0].id), (1, a.info().id));
+    let mut l = leo.join_room_by_code(&a.info().code, None).await.unwrap();
+    until(&mut a, |e| matches!(e, Event::Joined(_))).await;
+    assert_eq!((a.players().len(), l.players().len()), (2, 2));
+
+    l.send(7, Target::Others, b"hi");
+    let e = until(&mut a, |e| matches!(e, Event::Message { .. })).await;
+    assert!(
+        matches!(e, Event::Message { from, op: 7, data } if from == l.slot() && &data[..] == b"hi")
+    );
+    l.set_state(json!({"x": 1}));
+    let e = until(&mut l, |e| matches!(e, Event::Refused { .. })).await;
+    assert!(matches!(e, Event::Refused { code, .. } if code == "not_host"));
+
+    cut.send(1).unwrap();
+    until(&mut a, |e| matches!(e, Event::PlayerChanged(p) if !p.connected)).await;
+    a.set_state(json!({"round": 2}));
+    until(&mut l, |e| matches!(e, Event::Reconnected)).await;
+    until(&mut a, |e| matches!(e, Event::PlayerChanged(p) if p.connected)).await;
+    a.send(1, Target::One(l.slot()), []);
+    until(&mut l, |e| matches!(e, Event::Message { op: 1, .. })).await;
+    assert_eq!(l.state()["round"], 2);
+
+    // Dropping the room means leaving it.
+    drop(a);
+    until(&mut l, |e| matches!(e, Event::HostChanged(_))).await;
+    assert!(l.is_host());
+    leo.logout(false).await.unwrap();
+    let e = until(&mut l, |e| matches!(e, Event::Closed(_))).await;
+    assert!(matches!(e, Event::Closed(why) if why == "signed_out"));
+    assert!(l.next().await.is_none());
+}

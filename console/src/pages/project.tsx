@@ -10,8 +10,9 @@ import { Data } from "./data";
 import { LoginMethods } from "./login";
 import { Players } from "./players";
 import { KeyDialog } from "./projects";
+import { Rooms } from "./rooms";
 
-const tabs = ["overview", "players", "data", "login", "settings", "activity"] as const;
+const tabs = ["overview", "players", "rooms", "data", "login", "settings", "activity"] as const;
 
 export function ProjectPage({ me }: { me: Me }) {
   const { t } = useTranslation();
@@ -43,6 +44,8 @@ export function ProjectPage({ me }: { me: Me }) {
             </nav>
             {tab === "players" ? (
               <Players project={p.id} />
+            ) : tab === "rooms" ? (
+              <Rooms project={p.id} />
             ) : tab === "data" ? (
               <Data project={p.id} />
             ) : tab === "login" ? (

@@ -80,6 +80,50 @@ impl Signer {
     }
 }
 
+pub const TICKET_TTL_SECS: i64 = 30;
+
+/// Lets one player enter one room. Signed, so the server that hosts the room can check it
+/// without asking the one that issued it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Ticket {
+    iss: String,
+    aud: String,
+    exp: i64,
+    pub room: Uuid,
+    /// The player.
+    pub sub: Uuid,
+}
+
+impl Signer {
+    /// The audience differs from an access token's, so neither passes for the other.
+    fn ticket_audience(project: &ProjectId) -> String {
+        format!("room:{project}")
+    }
+
+    pub fn issue_ticket(&self, project: &ProjectId, room: Uuid, player: Uuid) -> Result<String> {
+        let ticket = Ticket {
+            iss: ISSUER.into(),
+            aud: Self::ticket_audience(project),
+            exp: chrono::Utc::now().timestamp() + TICKET_TTL_SECS,
+            room,
+            sub: player,
+        };
+        jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), &ticket, &self.encoding)
+            .map_err(Error::internal)
+    }
+
+    pub fn verify_ticket(&self, project: &ProjectId, token: &str) -> Result<Ticket> {
+        let mut v = Validation::new(Algorithm::EdDSA);
+        v.set_audience(&[Self::ticket_audience(project)]);
+        v.set_issuer(&[ISSUER]);
+        v.set_required_spec_claims(&["exp", "aud", "iss", "sub"]);
+        v.leeway = 5;
+        jsonwebtoken::decode::<Ticket>(token, &self.decoding, &v)
+            .map(|d| d.claims)
+            .map_err(|_| Error::unauthorized("invalid_ticket", "the ticket is invalid or expired"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,6 +136,10 @@ mod tests {
         let token = signer.issue(&a, player, Uuid::now_v7()).unwrap();
         assert_eq!(signer.verify(&a, &token).unwrap().sub, player);
         assert!(signer.verify(&b, &token).is_err());
+        let ticket = signer.issue_ticket(&a, Uuid::now_v7(), player).unwrap();
+        assert_eq!(signer.verify_ticket(&a, &ticket).unwrap().sub, player);
+        assert!(signer.verify_ticket(&b, &ticket).is_err());
+        assert!(signer.verify(&a, &ticket).is_err() && signer.verify_ticket(&a, &token).is_err());
         assert!(Signer::from_seed([8; 32]).unwrap().verify(&a, &token).is_err());
     }
 }

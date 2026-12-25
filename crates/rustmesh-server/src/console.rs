@@ -11,7 +11,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use rust_embed::RustEmbed;
 use rustmesh_core::{
@@ -50,6 +50,12 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{project}/login/{method}", put(set_method))
         .route("/projects/{project}/storage", get(list_objects).post(write_objects))
         .route("/projects/{project}/collections", get(list_collections))
+        .route("/projects/{project}/rooms", get(list_rooms))
+        .route("/projects/{project}/rooms/{room}", delete(close_room))
+        .route("/projects/{project}/rooms/{room}/players/{player}", delete(kick_player))
+        .route("/online", get(online))
+        .route("/dashboard", get(dashboard))
+        .route("/totals", get(totals))
         .route("/audit", get(list_audit))
         .route_layer(middleware::from_fn(require_changed_password));
     let signed_in = Router::new()
@@ -295,6 +301,7 @@ async fn delete_project(
         return Err(Error::invalid("name_mismatch", "the name does not match the project").into());
     }
     projects::delete(&s.db, &id).await?;
+    s.rooms.close_project(&id);
     let name = Some(project.name.as_str());
     audit::record(&s.db, &admin.username, "project.delete", Some(&id), name, &ip).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -400,6 +407,7 @@ async fn patch_player(
 ) -> ApiResult<Json<Player>> {
     let id = ProjectId::parse(&id)?;
     let p = players::set_disabled(&s.db, &id, player, b.disabled).await?;
+    s.rooms.sign_out(&id, player, |_| b.disabled);
     let action = if b.disabled { "player.disable" } else { "player.enable" };
     let target = player.to_string();
     audit::record(&s.db, &admin.username, action, Some(&id), Some(&target), &ip).await?;
@@ -415,6 +423,7 @@ async fn set_player_password(
 ) -> ApiResult<StatusCode> {
     let id = ProjectId::parse(&id)?;
     players::set_password(&s.db, &id, player, &b.password, None).await?;
+    s.rooms.sign_out(&id, player, |_| true);
     let target = player.to_string();
     audit::record(&s.db, &admin.username, "player.password", Some(&id), Some(&target), &ip).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -428,6 +437,7 @@ async fn delete_player(
 ) -> ApiResult<StatusCode> {
     let id = ProjectId::parse(&id)?;
     players::delete(&s.db, &id, player).await?;
+    s.rooms.sign_out(&id, player, |_| true);
     let target = player.to_string();
     audit::record(&s.db, &admin.username, "player.delete", Some(&id), Some(&target), &ip).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -501,6 +511,85 @@ async fn list_collections(
     Search(q): Search<CollectionsQuery>,
 ) -> ApiResult<Json<Vec<storage::Collection>>> {
     Ok(Json(storage::collections(&s.db, &ProjectId::parse(&id)?, q.owner).await?))
+}
+
+// Rooms and server status --------------------------------------------------------
+
+async fn list_rooms(
+    State(s): State<AppState>,
+    Params(id): Params<String>,
+) -> ApiResult<Json<Value>> {
+    let id = ProjectId::parse(&id)?;
+    let online = s.rooms.online().get(id.as_str()).copied().unwrap_or_default();
+    Ok(Json(json!({ "online": online.players, "rooms": s.rooms.details(&id) })))
+}
+
+async fn close_room(
+    State(s): State<AppState>,
+    Extension(admin): Extension<Admin>,
+    Params((id, room)): Params<(String, Uuid)>,
+    ClientIp(ip): ClientIp,
+) -> ApiResult<StatusCode> {
+    let id = ProjectId::parse(&id)?;
+    s.rooms.close(&id, room)?;
+    let target = room.to_string();
+    audit::record(&s.db, &admin.username, "room.close", Some(&id), Some(&target), &ip).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn kick_player(
+    State(s): State<AppState>,
+    Extension(admin): Extension<Admin>,
+    Params((id, room, player)): Params<(String, Uuid, Uuid)>,
+    ClientIp(ip): ClientIp,
+) -> ApiResult<StatusCode> {
+    let id = ProjectId::parse(&id)?;
+    s.rooms.kick(&id, room, player)?;
+    let target = player.to_string();
+    audit::record(&s.db, &admin.username, "room.kick", Some(&id), Some(&target), &ip).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Players connected and rooms in use, by project id.
+async fn online(State(s): State<AppState>) -> Json<Value> {
+    Json(json!(s.rooms.online()))
+}
+
+async fn dashboard(State(s): State<AppState>) -> Json<Value> {
+    let time = async |ok: bool, since: std::time::Instant| json!({ "ok": ok, "ms": since.elapsed().as_secs_f64() * 1000.0 });
+    let now = std::time::Instant::now;
+    let (database, cache) = tokio::join!(
+        async {
+            let t = now();
+            time(sqlx::query("SELECT 1").execute(&s.db).await.is_ok(), t).await
+        },
+        async {
+            let t = now();
+            time(s.limiter.ping().await.is_ok(), t).await
+        },
+    );
+    Json(json!({
+        "machine": s.metrics.machine(), "samples": s.metrics.samples(),
+        "database": database, "cache": cache,
+    }))
+}
+
+/// Counts that need the database, asked for less often than the live figures.
+async fn totals(State(s): State<AppState>) -> ApiResult<Json<Value>> {
+    let (projects, players, new, active, objects, bytes): (i64, i64, i64, i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM projects), count(*),
+                count(*) FILTER (WHERE created_at > now() - interval '24 hours'),
+                count(*) FILTER (WHERE last_login_at > now() - interval '24 hours'),
+                (SELECT count(*) FROM objects), pg_database_size(current_database())
+             FROM players",
+        )
+        .fetch_one(&s.db)
+        .await?;
+    Ok(Json(json!({
+        "projects": projects, "players": players, "new_players": new,
+        "active_players": active, "objects": objects, "database_bytes": bytes,
+    })))
 }
 
 #[derive(Deserialize)]

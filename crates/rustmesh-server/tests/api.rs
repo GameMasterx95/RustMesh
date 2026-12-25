@@ -1002,3 +1002,241 @@ fn openapi_describes_every_route() {
     assert!(routes.len() > 30);
     assert_eq!(documented, routes);
 }
+
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::Message as Ws;
+
+struct Socket(
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+);
+
+impl Socket {
+    async fn open(s: &Server, project: &str, hello: Value) -> Self {
+        let url = format!("{}/v1/{project}/rooms/socket", s.api.replace("http", "ws"));
+        let mut ws = tokio_tungstenite::connect_async(url).await.unwrap().0;
+        ws.send(Ws::text(hello.to_string())).await.unwrap();
+        Self(ws)
+    }
+    async fn send(&mut self, v: Value) {
+        self.0.send(Ws::text(v.to_string())).await.unwrap();
+    }
+    async fn data(&mut self, bytes: &[u8]) {
+        self.0.send(Ws::binary(bytes.to_vec())).await.unwrap();
+    }
+    async fn next(&mut self) -> Ws {
+        loop {
+            let next = tokio::time::timeout(std::time::Duration::from_secs(5), self.0.next());
+            match next.await.expect("a message within 5 s").expect("open").expect("valid") {
+                Ws::Ping(_) => {}
+                m => return m,
+            }
+        }
+    }
+    /// Skips ahead to the control message of this type.
+    async fn until(&mut self, kind: &str) -> Value {
+        loop {
+            match self.next().await {
+                Ws::Text(t) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["type"] == kind {
+                        return v;
+                    }
+                }
+                Ws::Close(c) => panic!("closed while waiting for {kind}: {c:?}"),
+                _ => {}
+            }
+        }
+    }
+    async fn closed(&mut self) -> (u16, String) {
+        loop {
+            if let Ws::Close(Some(c)) = self.next().await {
+                return (c.code.into(), c.reason.to_string());
+            }
+        }
+    }
+}
+
+impl Server {
+    async fn enter(&self, p: &str, who: &Value, body: Value) -> (Value, Socket, Value) {
+        let path =
+            if body.get("room").or(body.get("code")).is_some() { "/rooms/join" } else { "/rooms" };
+        let (st, v) = self.play(Method::POST, p, path, who, body).await;
+        assert!(st < 300, "{v}");
+        let mut ws = Socket::open(self, p, json!({"type": "join", "ticket": v["ticket"]})).await;
+        let hello = ws.until("joined").await;
+        (v["room"].clone(), ws, hello)
+    }
+}
+
+#[tokio::test]
+async fn players_meet_talk_and_come_back() {
+    let s = Server::ready().await;
+    let (p, key) = s.project("Game").await;
+    let ana = s.register(&p, "ana@example.com", Some("ana")).await;
+    let leo = s.register(&p, "leo@example.com", Some("leo")).await;
+    let new = json!({"name": "Duel", "max_players": 2, "metadata": {"map": "ice"}});
+    let (room, mut a, hello) = s.enter(&p, &ana, new).await;
+    assert_eq!(
+        (&hello["players"][0]["name"], &hello["players"][0]["host"]),
+        (&json!("ana"), &json!(true))
+    );
+    let (_, list) =
+        s.play(Method::GET, &p, "/rooms?where=%7B%22map%22:%22ice%22%7D", &leo, Value::Null).await;
+    assert_eq!(
+        (&list["rooms"][0]["players"], &list["rooms"][0]["max_players"]),
+        (&json!(1), &json!(2))
+    );
+    let (_, mut l, hello) = s.enter(&p, &leo, json!({"code": room["code"]})).await;
+    let slot = hello["you"].as_u64().unwrap() as u8;
+    assert_eq!(a.until("player").await["player"]["name"], "leo");
+
+    l.data(&[5, 0, 0, 0, b'h', b'i']).await;
+    assert_eq!(a.next().await, Ws::binary(vec![5, 0, slot, 0, b'h', b'i']));
+    l.send(json!({"type": "ping", "t": 17})).await;
+    assert_eq!(l.until("pong").await["t"], 17);
+    l.send(json!({"type": "update", "open": false})).await;
+    assert_eq!(l.until("error").await["code"], "not_host");
+    l.send(json!({"type": "nonsense"})).await;
+    assert_eq!(l.until("error").await["code"], "invalid_message");
+    a.send(json!({"type": "update", "state": {"round": 1}})).await;
+    assert_eq!(l.until("state").await["changes"]["round"], 1);
+
+    // The line drops without a goodbye, and Leo comes back to his seat.
+    drop(l);
+    assert_eq!(a.until("player").await["player"]["connected"], false);
+    let resume = json!({"type": "resume", "room": room["id"], "token": hello["resume_token"]});
+    let mut l = Socket::open(&s, &p, resume.clone()).await;
+    let back = l.until("resumed").await;
+    assert_eq!((&back["you"], &back["state"]["round"]), (&json!(slot), &json!(1)));
+    let mut again = Socket::open(&s, &p, resume.clone()).await;
+    again.until("resumed").await;
+    assert_eq!(l.closed().await, (4000, "replaced".into()));
+    let mut l = again;
+    let mut forged = resume;
+    forged["token"] = json!("rs_made-up");
+    assert_eq!(Socket::open(&s, &p, forged).await.closed().await, (4000, "not_found".into()));
+
+    // The console and the backend see it live.
+    let (_, v) = s.console(Method::GET, &format!("/projects/{p}/rooms"), Value::Null).await;
+    assert_eq!((&v["online"], v["rooms"][0]["members"].as_array().unwrap().len()), (&json!(2), 2));
+    assert_eq!(
+        s.console(Method::GET, "/online", Value::Null).await.1[&p],
+        json!({"players": 2, "rooms": 1})
+    );
+
+    // Leaving frees the seat; blocking takes the player out at once.
+    l.send(json!({"type": "leave"})).await;
+    assert_eq!(l.closed().await, (4000, "left".into()));
+    assert_eq!(a.until("player_left").await["reason"], "left");
+    let path = format!("{p}/server/players/{}", text(&ana["player"]["id"]));
+    s.api(Method::PATCH, &path, Some(&key), json!({"disabled": true})).await;
+    assert_eq!(a.closed().await, (4000, "signed_out".into()));
+    let (_, v) = s.api(Method::GET, &format!("{p}/server/rooms"), Some(&key), Value::Null).await;
+    assert_eq!(v["rooms"], json!([]));
+}
+
+#[tokio::test]
+async fn room_tickets_cannot_be_reused_or_moved() {
+    let s = Server::ready().await;
+    let (a, _) = s.project("A").await;
+    let (b, key_b) = s.project("B").await;
+    let ana = s.register(&a, "ana@example.com", None).await;
+    let leo = s.register(&b, "leo@example.com", None).await;
+    let (st, v) = s.play(Method::POST, &a, "/rooms", &ana, json!({})).await;
+    assert_eq!(st, 201);
+    let (room, hello) = (&v["room"], json!({"type": "join", "ticket": v["ticket"]}));
+    let refused =
+        async |project: &str, hello: Value| Socket::open(&s, project, hello).await.closed().await.1;
+    assert_eq!(refused(&b, hello.clone()).await, "invalid_ticket");
+    assert_eq!(
+        refused(&a, json!({"type": "join", "ticket": ana["access_token"]})).await,
+        "invalid_ticket"
+    );
+    assert_eq!(refused(&a, json!({"hello": 1})).await, "invalid_ticket");
+    let mut first = Socket::open(&s, &a, hello.clone()).await;
+    first.until("joined").await;
+    assert_eq!(refused(&a, hello).await, "invalid_ticket");
+
+    // From project B the room does not exist.
+    for body in [json!({"room": room["id"]}), json!({"code": room["code"]})] {
+        assert_eq!(s.play(Method::POST, &b, "/rooms/join", &leo, body).await.0, 404);
+    }
+    let path = format!("{b}/server/rooms/{}", text(&room["id"]));
+    assert_eq!(s.api(Method::DELETE, &path, Some(&key_b), Value::Null).await.0, 404);
+    let (_, v) = s.console(Method::GET, &format!("/projects/{b}/rooms"), Value::Null).await;
+    assert_eq!(v, json!({"online": 0, "rooms": []}));
+
+    // Coming in from another tab moves the player there.
+    let (_, mut second, _) = s.enter(&a, &ana, json!({"room": room["id"]})).await;
+    assert_eq!(first.closed().await, (4000, "replaced".into()));
+    // Signing out leaves the room; so does deleting the project.
+    s.play(Method::POST, &a, "/auth/logout", &ana, json!({})).await;
+    assert_eq!(second.closed().await.1, "signed_out");
+    let (_, mut l, _) = s.enter(&b, &leo, json!({})).await;
+    s.console(Method::DELETE, &format!("/projects/{b}"), json!({"name": "B"})).await;
+    assert_eq!(l.closed().await.1, "room_closed");
+}
+
+#[tokio::test]
+async fn rooms_resist_abuse() {
+    let s = Server::ready().await;
+    let (p, _) = s.project("Game").await;
+    let ana = s.register(&p, "ana@example.com", None).await;
+    let leo = s.register(&p, "leo@example.com", None).await;
+    for bad in [
+        json!({"max_players": 0}),
+        json!({"max_players": 101}),
+        json!({"metadata": {"x": "y".repeat(5000)}}),
+        json!({"reconnect_seconds": 301}),
+        json!({"name": "n".repeat(61)}),
+    ] {
+        assert_eq!(s.play(Method::POST, &p, "/rooms", &ana, bad).await.0, 400);
+    }
+    let (room, mut a, _) = s.enter(&p, &ana, json!({"private": true, "password": "x1"})).await;
+    let (_, v) = s.play(Method::GET, &p, "/rooms?all=true", &leo, Value::Null).await;
+    assert_eq!(v["rooms"], json!([]));
+    let mut last = 0;
+    for _ in 0..31 {
+        let guess = json!({"code": room["code"], "password": "no"});
+        last = s.play(Method::POST, &p, "/rooms/join", &leo, guess).await.0;
+    }
+    assert_eq!(last, 429);
+    // A flood ends the connection and frees the seat.
+    for _ in 0..600 {
+        if a.0.send(Ws::binary(vec![1, 0, 0, 0])).await.is_err() {
+            break;
+        }
+    }
+    assert_eq!(a.closed().await, (4000, "rate_limited".into()));
+    let (_, mut a, _) = s.enter(&p, &ana, json!({})).await;
+    let _ = a.0.send(Ws::binary(vec![0; 70 * 1024])).await;
+    let gone = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(Ok(m)) = a.0.next().await {
+            assert!(!matches!(m, Ws::Binary(_)));
+        }
+    });
+    gone.await.expect("oversized messages end the connection");
+    // Without a session there is nothing to see.
+    assert_eq!(s.api(Method::GET, &format!("{p}/rooms"), None, Value::Null).await.0, 401);
+}
+
+#[tokio::test]
+async fn the_dashboard_has_live_figures() {
+    let mut s = Server::ready().await;
+    s.project("Game").await;
+    tokio::time::sleep(std::time::Duration::from_millis(4300)).await;
+    let (st, v) = s.console(Method::GET, "/dashboard", Value::Null).await;
+    assert_eq!(st, 200);
+    let sample = &v["samples"][0];
+    let number = |v: &Value| v.as_f64().unwrap();
+    assert!((0.0..=100.0).contains(&number(&sample["cpu"])));
+    assert!(number(&sample["memory"]) > number(&sample["memory_self"]));
+    assert!(number(&sample["memory_self"]) > 1e6 && number(&v["machine"]["disk_total"]) > 1e9);
+    assert_eq!((&v["database"]["ok"], &v["cache"]["ok"]), (&json!(true), &json!(true)));
+    let (_, v) = s.console(Method::GET, "/totals", Value::Null).await;
+    assert_eq!((&v["projects"], &v["players"]), (&json!(1), &json!(0)));
+    s.cookie.clear();
+    for path in ["/dashboard", "/totals", "/online"] {
+        assert_eq!(s.console(Method::GET, path, Value::Null).await.0, 401);
+    }
+}

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: RustMesh game API
-  version: 0.2.0
+  version: 0.3.0
   license: { name: Apache-2.0, identifier: Apache-2.0 }
   description: |
     What games and game backends call. Guides: https://github.com/GameMasterx95/RustMesh/tree/main/docs
@@ -258,6 +258,47 @@ paths:
       responses:
         "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/Object' } } } }
         default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/rooms:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    get:
+      operationId: listRooms
+      tags: [Rooms]
+      summary: "Public rooms with free seats, newest first"
+      security: [{ playerSession: [] }]
+      parameters: [{ $ref: '#/components/parameters/where' }, { $ref: '#/components/parameters/all_rooms' }, { $ref: '#/components/parameters/limit' }]
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/RoomList' } } } }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createRoom
+      tags: [Rooms]
+      summary: "Create a room and get a ticket to enter it as host"
+      security: [{ playerSession: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/NewRoom' } } } }
+      responses:
+        "201": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/RoomEntry' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/rooms/join:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    post:
+      operationId: joinRoom
+      tags: [Rooms]
+      summary: "Reserve a seat for 30 seconds and get a ticket"
+      security: [{ playerSession: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/JoinRoom' } } } }
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/RoomEntry' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/rooms/socket:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    get:
+      operationId: roomSocket
+      tags: [Rooms]
+      summary: "WebSocket. Send the ticket in the first message; the protocol is in docs/rooms.md"
+      security: []
+      responses:
+        "101": { description: Done }
+        default: { $ref: '#/components/responses/Error' }
   /v1/{project}/server/players:
     parameters: [{ $ref: '#/components/parameters/project' }]
     get:
@@ -338,6 +379,26 @@ paths:
       responses:
         "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/BatchResult' } } } }
         default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/server/rooms:
+    parameters: [{ $ref: '#/components/parameters/project' }]
+    get:
+      operationId: serverRooms
+      tags: [Backend (private key)]
+      summary: "Every room, private ones too, with who is inside"
+      security: [{ privateKey: [] }]
+      responses:
+        "200": { description: Done, content: { application/json: { schema: { $ref: '#/components/schemas/RoomDetailList' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/{project}/server/rooms/{room}:
+    parameters: [{ $ref: '#/components/parameters/project' }, { $ref: '#/components/parameters/room' }]
+    delete:
+      operationId: serverCloseRoom
+      tags: [Backend (private key)]
+      summary: "Close a room and take everyone out"
+      security: [{ privateKey: [] }]
+      responses:
+        "204": { description: Done }
+        default: { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:
     playerSession: { type: http, scheme: bearer, description: "The access_token of a session" }
@@ -368,6 +429,8 @@ components:
     before: { name: before, in: query, description: "`next` of the previous page", schema: { type: integer } }
     before_player: { name: before, in: query, description: "`next` of the previous page", schema: { type: string, format: uuid } }
     limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+    room: { name: room, in: path, required: true, schema: { type: string, format: uuid } }
+    all_rooms: { name: all, in: query, description: "Also full rooms and those closed to new players", schema: { type: boolean, default: false } }
     search: { name: search, in: query, description: "Part of an email, name or id", schema: { type: string } }
     in_method: { name: method, in: query, schema: { $ref: '#/components/schemas/Method' } }
     if_version: { name: if_version, in: query, schema: { type: integer } }
@@ -547,3 +610,67 @@ components:
       type: object
       required: [operations]
       properties: { operations: { type: array, minItems: 1, maxItems: 100, items: { $ref: '#/components/schemas/ServerOperation' } } }
+    Room:
+      type: object
+      required: [id, code, name, private, has_password, open, players, max_players, metadata, reconnect_seconds, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string, description: Six characters to share }
+        name: { type: [string, "null"] }
+        private: { type: boolean }
+        has_password: { type: boolean }
+        open: { type: boolean, description: Whether new players may enter }
+        players: { type: integer }
+        max_players: { type: integer }
+        metadata: { type: object }
+        reconnect_seconds: { type: integer }
+        created_at: { type: string, format: date-time }
+    RoomList:
+      type: object
+      required: [rooms]
+      properties: { rooms: { type: array, items: { $ref: '#/components/schemas/Room' } } }
+    RoomDetailList:
+      type: object
+      required: [rooms]
+      properties:
+        rooms:
+          type: array
+          items:
+            allOf:
+              - $ref: '#/components/schemas/Room'
+              - type: object
+                required: [members]
+                properties: { members: { type: array, items: { $ref: '#/components/schemas/RoomMember' } } }
+    RoomMember:
+      type: object
+      required: [slot, id, name, avatar_url, host, connected]
+      properties:
+        slot: { type: integer }
+        id: { type: string, format: uuid }
+        name: { type: [string, "null"] }
+        avatar_url: { type: [string, "null"] }
+        host: { type: boolean }
+        connected: { type: boolean }
+    NewRoom:
+      type: object
+      properties:
+        name: { type: [string, "null"], maxLength: 60 }
+        max_players: { type: integer, minimum: 1, maximum: 100, default: 8 }
+        private: { type: boolean, default: false }
+        password: { type: [string, "null"] }
+        metadata: { type: object, description: "Up to 4 KB, shown in the list" }
+        reconnect_seconds: { type: integer, minimum: 0, maximum: 300, default: 30 }
+    JoinRoom:
+      type: object
+      description: Either room or code
+      properties:
+        room: { type: string, format: uuid }
+        code: { type: string }
+        password: { type: [string, "null"] }
+    RoomEntry:
+      type: object
+      required: [room, ticket, server]
+      properties:
+        room: { $ref: '#/components/schemas/Room' }
+        ticket: { type: string, description: Works once within 30 seconds }
+        server: { type: [string, "null"], description: "Address of the server that hosts the room; null means this one" }

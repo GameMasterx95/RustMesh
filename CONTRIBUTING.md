@@ -27,6 +27,7 @@ reload.
 | Path | Contents |
 |---|---|
 | `crates/rustmesh-core` | Projects, players, sessions and limits. No HTTP |
+| `crates/rustmesh-realtime` | Rooms, in memory and without sockets |
 | `crates/rustmesh-server` | The `rustmesh` program: game API, console API, startup |
 | `clients/js`, `clients/rust` | Clients that games use |
 | `examples` | Small programs that show how to use them |

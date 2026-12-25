@@ -21,7 +21,7 @@ test("both languages have the same texts and placeholders", () => {
 test("every action the server records has a text", () => {
   const dir = "../crates/rustmesh-server/src/";
   const source = readdirSync(dir).map((f) => readFileSync(dir + f, "utf8")).join("\n");
-  const actions = new Set(source.match(/"(admin|project|player|data)\.[a-z_]+"/g));
+  const actions = new Set(source.match(/"(admin|project|player|data|room)\.[a-z_]+"/g));
   expect(actions.size).toBeGreaterThan(10);
   const known = flat(en.actions);
   for (const a of actions) expect(known).toHaveProperty([a.slice(1, -1)]);

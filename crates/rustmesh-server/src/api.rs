@@ -2,6 +2,7 @@
 use crate::{
     AppState,
     http::{ApiError, ApiResult, Body, ClientIp, Params, Search, bearer},
+    rooms,
 };
 use axum::{
     Extension, Json, Router,
@@ -38,6 +39,8 @@ pub fn router(state: AppState) -> Router {
         .route("/players/{player}/password", put(server_password))
         .route("/storage", get(server_objects))
         .route("/storage/batch", post(server_batch))
+        .route("/rooms", get(rooms::server_list))
+        .route("/rooms/{room}", delete(rooms::server_close))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_key));
     let project = Router::new()
         .route("/auth/register", post(register))
@@ -58,6 +61,9 @@ pub fn router(state: AppState) -> Router {
         .route("/storage/batch", post(batch))
         .route("/storage/{collection}/{key}", get(get_object).put(put_object).delete(delete_object))
         .route("/data", get(list_data))
+        .route("/rooms", get(rooms::list).post(rooms::create))
+        .route("/rooms/join", post(rooms::join))
+        .route("/rooms/socket", get(rooms::socket))
         .route("/data/{collection}/{key}", get(get_data))
         .nest("/server", server)
         .route_layer(middleware::from_fn_with_state(state.clone(), project_scope));
@@ -135,9 +141,9 @@ fn with_cors(mut res: Response, origin: Option<&HeaderValue>) -> Response {
     res
 }
 
-struct Auth {
-    player: Player,
-    session: Uuid,
+pub struct Auth {
+    pub player: Player,
+    pub session: Uuid,
 }
 
 impl FromRequestParts<AppState> for Auth {
@@ -321,7 +327,9 @@ async fn unlink(
     Params((_, method)): Params<(String, String)>,
 ) -> ApiResult<Json<Player>> {
     let player = auth.player.id;
-    Ok(Json(players::unlink(&s.db, &project, player, auth.session, &method).await?))
+    let updated = players::unlink(&s.db, &project, player, auth.session, &method).await?;
+    s.rooms.sign_out(&project, player, |sid| sid != auth.session);
+    Ok(Json(updated))
 }
 
 #[derive(Deserialize)]
@@ -352,6 +360,7 @@ async fn logout(
 ) -> ApiResult<StatusCode> {
     let session = (!b.everywhere).then_some(auth.session);
     players::logout(&s.db, &project, auth.player.id, session).await?;
+    s.rooms.sign_out(&project, auth.player.id, |sid| session.is_none_or(|only| only == sid));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -377,6 +386,7 @@ async fn change_password(
         &b.new_password,
     )
     .await?;
+    s.rooms.sign_out(&project, auth.player.id, |sid| sid != auth.session);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -633,6 +643,7 @@ async fn server_patch(
     Body(b): Body<PatchPlayer>,
 ) -> ApiResult<Json<Player>> {
     let p = players::set_disabled(&s.db, &project, player, b.disabled).await?;
+    s.rooms.sign_out(&project, player, |_| b.disabled);
     let action = if b.disabled { "player.disable" } else { "player.enable" };
     audit::record(&s.db, KEY_ACTOR, action, Some(&project), Some(&player.to_string()), &ip).await?;
     Ok(Json(p))
@@ -651,6 +662,7 @@ async fn server_password(
     Body(b): Body<NewPassword>,
 ) -> ApiResult<StatusCode> {
     players::set_password(&s.db, &project, player, &b.password, None).await?;
+    s.rooms.sign_out(&project, player, |_| true);
     let target = player.to_string();
     audit::record(&s.db, KEY_ACTOR, "player.password", Some(&project), Some(&target), &ip).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -663,6 +675,7 @@ async fn server_delete(
     ClientIp(ip): ClientIp,
 ) -> ApiResult<Json<Value>> {
     players::delete(&s.db, &project, player).await?;
+    s.rooms.sign_out(&project, player, |_| true);
     let target = player.to_string();
     audit::record(&s.db, KEY_ACTOR, "player.delete", Some(&project), Some(&target), &ip).await?;
     Ok(Json(json!({ "deleted": player })))

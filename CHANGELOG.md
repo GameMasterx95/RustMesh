@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+- Real-time rooms: public or private, with code, password, host, shared state, messages in
+  JSON or bytes, and automatic reconnection. In both clients.
+- The console opens on a dashboard with processor, memory, network, players online and rooms
+  in real time.
+- Console: live rooms in each project, where you can remove players and close rooms.
+- Example: star-chase, a game for up to eight players.
+
 ## 0.2.0
 
 - Sign in as a guest or with Google, switched on and off per project. Players can link

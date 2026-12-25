@@ -37,6 +37,47 @@ export type StoredObject = {
   updated_at: string;
 };
 export type ObjectPage = { objects: StoredObject[]; next: number | null };
+export type Online = Record<string, { players: number; rooms: number }>;
+export type Room = {
+  id: string;
+  code: string;
+  name: string | null;
+  private: boolean;
+  has_password: boolean;
+  open: boolean;
+  players: number;
+  max_players: number;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  members: { slot: number; id: string; name: string | null; host: boolean; connected: boolean }[];
+};
+export type Sample = {
+  t: number;
+  cpu: number;
+  cpu_self: number;
+  memory: number;
+  memory_self: number;
+  received: number;
+  sent: number;
+  online: number;
+  rooms: number;
+  messages: number;
+};
+type Service = { ok: boolean; ms: number };
+export type Dashboard = {
+  machine: { cores: number; memory_total: number; disk_total: number; disk_used: number; uptime_seconds: number };
+  samples: Sample[];
+  database: Service;
+  cache: Service;
+};
+export type Totals = {
+  projects: number;
+  players: number;
+  new_players: number;
+  active_players: number;
+  objects: number;
+  database_bytes: number;
+};
 export type PlayerPage = { players: Player[]; next: string | null };
 export type AuditEntry = {
   id: number;

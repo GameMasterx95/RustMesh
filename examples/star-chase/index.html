@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Star chase · RustMesh example</title>
+    <style>
+      :root { font: 17px/1.5 system-ui, sans-serif; color: #e8edf5; background: #131a2b; }
+      body { max-width: 50rem; margin: 0 auto; padding: 1.25rem 1rem; }
+      h1 { margin: 0; font-size: 1.6rem; }
+      input, button { font: inherit; padding: 0.55rem 0.9rem; border-radius: 6px; border: 1px solid #46527a; background: #1d2740; color: inherit; }
+      button { cursor: pointer; }
+      button.main { background: #ffd166; border-color: #ffd166; color: #1b1505; font-weight: 600; }
+      .row { display: flex; flex-wrap: wrap; gap: 0.6rem; margin: 1rem 0; align-items: center; }
+      ul { list-style: none; padding: 0; margin: 0; }
+      #rooms li { display: flex; justify-content: space-between; align-items: center; padding: 0.5rem 0; border-top: 1px solid #2b3658; }
+      canvas { width: 100%; background: #0c1120; border-radius: 8px; touch-action: none; display: block; }
+      #scores { display: flex; flex-wrap: wrap; gap: 0.4rem 1.25rem; }
+      #scores i { display: inline-block; width: 0.8em; height: 0.8em; border-radius: 50%; margin-right: 0.4em; }
+      #status { min-height: 1.6em; color: #b9c4dd; }
+      [hidden] { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <h1>Star chase</h1>
+    <p id="status" role="status"></p>
+
+    <section id="lobby" hidden>
+      <div class="row">
+        <input id="name" maxlength="20" placeholder="Your name" aria-label="Your name" />
+        <button id="create" class="main">Create a room</button>
+      </div>
+      <form id="by-code" class="row">
+        <input id="code" maxlength="6" size="8" placeholder="Code" aria-label="Room code" required />
+        <button>Join with a code</button>
+      </form>
+      <h2>Open rooms</h2>
+      <ul id="rooms"></ul>
+    </section>
+
+    <section id="game" hidden>
+      <div class="row">
+        <span>Code <strong id="room-code"></strong></span>
+        <span id="count"></span>
+        <span id="ping"></span>
+        <button id="leave">Leave</button>
+      </div>
+      <canvas id="view" width="800" height="500"></canvas>
+      <ul id="scores" class="row"></ul>
+      <p>Move with the arrows or WASD, or drag on the board.</p>
+    </section>
+
+    <script type="module">
+      import { RustMesh } from "../../clients/js/dist/index.js";
+
+      const $ = (id) => document.getElementById(id);
+      const say = (text) => ($("status").textContent = text);
+      const COLORS = ["#ffd166", "#06d6a0", "#ef476f", "#4cc9f0", "#c77dff", "#ff9f1c", "#90e0ef", "#f28482"];
+      const colorOf = (slot) => COLORS[(slot - 1) % COLORS.length];
+      const [W, H, SPEED, REACH] = [800, 500, 260, 26];
+
+      // Our own message numbers.
+      const POSITION = 1; // everyone → others: two floats
+      const TOUCHED = 2; // anyone → host: "I reached star number n"
+
+      const query = new URLSearchParams(location.search);
+      const project = query.get("project");
+      if (!project) say("Add ?project=YOUR_PROJECT_ID to the address of this page.");
+      else {
+        const mesh = new RustMesh({ url: query.get("url") ?? "http://localhost:7400", project });
+        start(mesh).catch((e) => say(e.code === "method_disabled" ? "Turn on Guest in the project's Login tab." : e.message));
+      }
+
+      async function start(mesh) {
+        if (!(await mesh.auth.isSignedIn())) await mesh.auth.guest();
+        const me = await mesh.players.me();
+        $("name").value = me.display_name ?? "";
+
+        const guard = (action) => async (event) => {
+          event?.preventDefault();
+          try {
+            await action();
+          } catch (e) {
+            say({ room_full: "That room is full.", not_found: "No room has that code." }[e.code] ?? e.message);
+          }
+        };
+        async function enter(open) {
+          await mesh.players.update({ display_name: $("name").value.trim() || "Pilot" });
+          $("lobby").hidden = true;
+          try {
+            play(await open(), lobby);
+          } catch (e) {
+            await lobby();
+            throw e;
+          }
+        }
+        $("create").onclick = guard(() =>
+          enter(() => mesh.rooms.create({ name: `${$("name").value.trim() || "Pilot"}'s sky`, metadata: { game: "star-chase" } })),
+        );
+        $("by-code").onsubmit = guard(() => enter(() => mesh.rooms.join({ code: $("code").value })));
+
+        async function refresh() {
+          const rooms = await mesh.rooms.list({ where: { game: "star-chase" } });
+          $("rooms").replaceChildren(
+            ...rooms.map((r) => {
+              const li = document.createElement("li");
+              const button = document.createElement("button");
+              button.textContent = "Join";
+              button.onclick = guard(() => enter(() => mesh.rooms.join(r.id)));
+              li.append(`${r.name} · ${r.players}/${r.max_players}`, button);
+              return li;
+            }),
+          );
+          if (!rooms.length) $("rooms").textContent = "None yet. Create the first one!";
+        }
+        async function lobby(message = "") {
+          $("game").hidden = true;
+          $("lobby").hidden = false;
+          say(message);
+          await refresh();
+        }
+        setInterval(() => !$("lobby").hidden && !document.hidden && refresh().catch(() => {}), 3000);
+        await lobby();
+      }
+
+      function play(room, done) {
+        $("game").hidden = false;
+        say("");
+        const pen = $("view").getContext("2d");
+        const keys = new Set();
+        const others = new Map(); // slot → where they are drawn and where they are going
+        const mine = { x: Math.random() * W, y: Math.random() * H };
+        let drag = null;
+        let claimed = -1;
+        let running = true;
+
+        // The host keeps the star and the scores in the shared state. If the host leaves,
+        // the next one finds everything there and carries on.
+        const newStar = (n) => ({ n, x: 40 + Math.random() * (W - 80), y: 40 + Math.random() * (H - 80) });
+        const host = () => room.isHost && !room.state.star && room.setState({ star: newStar(0), scores: {} });
+
+        function award(slot, n) {
+          const { star, scores } = room.state;
+          if (!star || star.n !== n) return; // Someone else was faster.
+          room.setState({ star: newStar(n + 1), scores: { ...scores, [slot]: (scores[slot] ?? 0) + 1 } });
+        }
+        const sendPosition = () => room.send(POSITION, new Float32Array([mine.x, mine.y]));
+
+        room.on("message", (m) => {
+          if (m.op === POSITION && m.data.length === 8) {
+            const view = new DataView(m.data.buffer, m.data.byteOffset);
+            const to = { x: view.getFloat32(0, true), y: view.getFloat32(4, true) };
+            const p = others.get(m.from);
+            others.set(m.from, { x: p?.x ?? to.x, y: p?.y ?? to.y, to });
+          } else if (m.op === TOUCHED && room.isHost) award(m.from, m.json());
+        });
+        room.on("join", (p) => (say(`${p.name} is here.`), sendPosition(), panel()));
+        room.on("leave", ({ player }) => (others.delete(player.slot), say(`${player.name} left.`), panel()));
+        room.on("player", (p) => (say(p.connected ? `${p.name} is back.` : `${p.name} lost the connection…`), panel()));
+        room.on("host", host);
+        room.on("state", panel);
+        room.on("reconnecting", () => say("Connection lost. Trying to come back…"));
+        room.on("reconnected", () => (say("You are back."), sendPosition(), panel()));
+        room.on("close", (why) => {
+          running = false;
+          clearInterval(timer);
+          removeEventListener("keydown", key);
+          removeEventListener("keyup", key);
+          done({ left: "", lost: "The connection could not be recovered." }[why] ?? `The room ended (${why}).`);
+        });
+
+        function panel() {
+          $("room-code").textContent = room.info.code;
+          $("count").textContent = `${room.players.size}/${room.info.max_players} players`;
+          $("scores").replaceChildren(
+            ...[...room.players.values()].map((p) => {
+              const li = document.createElement("li");
+              const dot = document.createElement("i");
+              dot.style.background = colorOf(p.slot);
+              li.append(dot, `${p.name}${p.slot === room.slot ? " (you)" : ""}: ${room.state.scores?.[p.slot] ?? 0}`);
+              return li;
+            }),
+          );
+        }
+
+        const DIRECTIONS = { ArrowLeft: [-1, 0], KeyA: [-1, 0], ArrowRight: [1, 0], KeyD: [1, 0], ArrowUp: [0, -1], KeyW: [0, -1], ArrowDown: [0, 1], KeyS: [0, 1] };
+        function key(e) {
+          if (!DIRECTIONS[e.code]) return;
+          e.preventDefault();
+          if (e.type === "keydown") keys.add(e.code);
+          else keys.delete(e.code);
+        }
+        addEventListener("keydown", key);
+        addEventListener("keyup", key);
+        $("view").onpointerdown = $("view").onpointermove = (e) => {
+          const box = $("view").getBoundingClientRect();
+          drag = e.buttons ? { x: ((e.clientX - box.left) / box.width) * W, y: ((e.clientY - box.top) / box.height) * H } : null;
+        };
+        $("view").onpointerup = $("view").onpointerleave = () => (drag = null);
+        $("leave").onclick = () => room.leave();
+
+        let sent = "";
+        const timer = setInterval(() => {
+          // 20 times per second, and only when something changed.
+          const now = `${mine.x.toFixed(1)},${mine.y.toFixed(1)}`;
+          if (now !== sent && sendPosition()) sent = now;
+          $("ping").textContent = `${room.ping} ms`;
+        }, 50);
+
+        function disc(x, y, r, color, alpha = 1) {
+          pen.globalAlpha = alpha;
+          pen.fillStyle = color;
+          pen.beginPath();
+          pen.arc(x, y, r, 0, 7);
+          pen.fill();
+          pen.globalAlpha = 1;
+        }
+        function label(text, x, y) {
+          pen.fillStyle = "#e8edf5";
+          pen.font = "14px system-ui";
+          pen.textAlign = "center";
+          pen.fillText(text, x, y - 24);
+        }
+        let last = performance.now();
+        function frame(time) {
+          if (!running) return;
+          const dt = Math.min((time - last) / 1000, 0.1);
+          last = time;
+          let [dx, dy] = [0, 0];
+          for (const k of keys) (dx += DIRECTIONS[k][0]), (dy += DIRECTIONS[k][1]);
+          if (drag && Math.hypot(drag.x - mine.x, drag.y - mine.y) > 4) [dx, dy] = [drag.x - mine.x, drag.y - mine.y];
+          const length = Math.hypot(dx, dy);
+          if (length) {
+            mine.x = Math.max(16, Math.min(W - 16, mine.x + (dx / length) * SPEED * dt));
+            mine.y = Math.max(16, Math.min(H - 16, mine.y + (dy / length) * SPEED * dt));
+          }
+
+          pen.clearRect(0, 0, W, H);
+          const star = room.state.star;
+          if (star) {
+            pen.fillStyle = "#fff3c4";
+            pen.font = `${30 + Math.sin(time / 200) * 3}px system-ui`;
+            pen.textAlign = "center";
+            pen.textBaseline = "middle";
+            pen.fillText("★", star.x, star.y);
+            pen.textBaseline = "alphabetic";
+            if (star.n !== claimed && Math.hypot(star.x - mine.x, star.y - mine.y) < REACH) {
+              const asked = room.isHost ? (award(room.slot, star.n), true) : room.send(TOUCHED, star.n, [...room.players.values()].find((p) => p.host).slot);
+              if (asked) claimed = star.n;
+            }
+          }
+          for (const [slot, p] of others) {
+            // Glides towards the last position received, so 20 updates look like 60.
+            const t = 1 - Math.exp(-dt * 18);
+            p.x += (p.to.x - p.x) * t;
+            p.y += (p.to.y - p.y) * t;
+            const player = room.players.get(slot);
+            if (!player) continue;
+            disc(p.x, p.y, 16, colorOf(slot), player.connected ? 1 : 0.35);
+            label(player.name, p.x, p.y);
+          }
+          disc(mine.x, mine.y, 16, colorOf(room.slot));
+          label("you", mine.x, mine.y);
+          requestAnimationFrame(frame);
+        }
+        host();
+        panel();
+        sendPosition();
+        requestAnimationFrame(frame);
+      }
+    </script>
+  </body>
+</html>

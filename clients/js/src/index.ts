@@ -1,3 +1,9 @@
+import { RustMeshError } from "./error.js";
+import { type JoinRequest, type NewRoom, Room, type RoomInfo } from "./room.js";
+
+export * from "./error.js";
+export * from "./room.js";
+
 export type MethodName = "email" | "google" | "guest";
 
 export interface Player {
@@ -71,21 +77,6 @@ export interface Options {
   project: string;
   /** Defaults to `localStorage` in browsers and to memory elsewhere. */
   store?: KeyValueStore;
-}
-
-export class RustMeshError extends Error {
-  override name = "RustMeshError";
-  constructor(
-    /** HTTP status, or `0` when the server did not answer. */
-    readonly status: number,
-    /** Stable code such as `email_taken`; see the API docs. */
-    readonly code: string,
-    message: string,
-    /** Seconds to wait, when `code` is `rate_limited`. */
-    readonly retryAfter?: number,
-  ) {
-    super(message);
-  }
 }
 
 interface Session {
@@ -335,6 +326,29 @@ export class RustMesh {
       const body = { operations: list };
       type Result = { collection: string; key: string; version: number | null };
       return (await this.#call<{ results: Result[] }>("POST", "/storage/batch", body)).results;
+    },
+  };
+
+  async #enterRoom(path: string, body: unknown): Promise<Room> {
+    type Entry = { room: RoomInfo; ticket: string; server: string | null };
+    const { room, ticket, server } = await this.#call<Entry>("POST", path, body);
+    const base = server ? this.#base.replace(/^https?:\/\/[^/]+/, server) : this.#base;
+    return Room.open(`${base.replace(/^http/, "ws")}/rooms/socket`, ticket, room);
+  }
+
+  /** Places where players play together. */
+  readonly rooms = {
+    /** Creates a room and enters it as its host. */
+    create: (options: NewRoom = {}) => this.#enterRoom("/rooms", options),
+    /** Enters by the room's id, or with `{ code }`. */
+    join: (room: string | JoinRequest) => this.#enterRoom("/rooms/join", typeof room === "string" ? { room } : room),
+    /** Public rooms that can be entered, newest first. */
+    list: async (options: { where?: Record<string, unknown>; all?: boolean; limit?: number } = {}) => {
+      const q = new URLSearchParams();
+      if (options.where) q.set("where", JSON.stringify(options.where));
+      if (options.all) q.set("all", "true");
+      if (options.limit) q.set("limit", String(options.limit));
+      return (await this.#call<{ rooms: RoomInfo[] }>("GET", `/rooms?${q}`)).rooms;
     },
   };
 

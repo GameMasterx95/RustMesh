@@ -3,10 +3,14 @@ pub mod config;
 pub mod console;
 pub mod google;
 pub mod http;
+pub mod metrics;
+pub mod rooms;
 
 use config::Config;
+use metrics::Metrics;
 use redis::aio::ConnectionManager;
 use rustmesh_core::{Error, MIGRATOR, Result, admins, limiter::Limiter, tokens::Signer};
+use rustmesh_realtime::Rooms;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::{sync::Arc, time::Duration};
 
@@ -16,6 +20,8 @@ pub struct AppState {
     pub limiter: Limiter,
     pub signer: Arc<Signer>,
     pub google: Arc<google::Google>,
+    pub rooms: Arc<Rooms>,
+    pub metrics: Arc<Metrics>,
     pub trust_proxy: bool,
     pub public_url: Option<String>,
 }
@@ -33,12 +39,17 @@ impl AppState {
         let signer = Arc::new(Signer::load_or_create(&c.data_dir.join("signing.key"))?);
         let set = |v: &Option<String>| v.clone().filter(|v| !v.is_empty());
         let google = Arc::new(google::Google::new(c.google_certs_url.clone())?);
+        let rooms = Arc::new(Rooms::default());
+        rooms::keep_tidy(&rooms);
+        let metrics = Metrics::start(c.data_dir.clone(), &rooms);
         admins::seed(&db, set(&c.admin_user).as_deref(), set(&c.admin_password).as_deref()).await?;
         Ok(Self {
             db,
             limiter,
             signer,
             google,
+            rooms,
+            metrics,
             trust_proxy: c.trust_proxy,
             public_url: set(&c.public_url),
         })

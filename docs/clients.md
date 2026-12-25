@@ -5,17 +5,17 @@ They are not on npm or crates.io yet, so install them from this repository.
 
 ## JavaScript and TypeScript
 
-For browsers and Node 20 or later. You need [pnpm](https://pnpm.io/installation) to build it.
+For browsers and Node 20 or later (22 for rooms). You need [pnpm](https://pnpm.io/installation) to build it.
 
 ```bash
 git clone https://github.com/GameMasterx95/RustMesh.git
 cd RustMesh/clients/js && pnpm install && pnpm pack
 ```
 
-That creates `rustmesh-client-0.2.0.tgz`. In your game's folder:
+That creates `rustmesh-client-0.3.0.tgz`. In your game's folder:
 
 ```bash
-npm install /path/to/rustmesh-client-0.2.0.tgz
+npm install /path/to/rustmesh-client-0.3.0.tgz
 ```
 
 ```ts
@@ -40,6 +40,7 @@ try {
 | `mesh.players` | `me`, `update`, `get` |
 | `mesh.storage` | `get`, `set`, `delete`, `list`, `batch` |
 | `mesh.data` | `get`, `list` |
+| `mesh.rooms` | `create`, `join`, `list`; see [Rooms](rooms.md) |
 
 The session is kept in `localStorage`. Elsewhere it lives in memory, unless you pass a
 `store` with `getItem`, `setItem` and `removeItem`.
@@ -72,6 +73,8 @@ async fn main() -> Result<(), rustmesh_client::Error> {
 brings it back at the next start. Save it again when the game closes, because it changes each
 time it is renewed.
 
+For real-time play, see [Rooms](rooms.md#in-rust).
+
 For guests, create an id once with `new_device_id()`, keep it, and pass it to `login_guest`.
 
 `cargo doc --open -p rustmesh-client` shows everything else. A plugin for Bevy comes later;
@@ -80,4 +83,5 @@ until then, run these calls in a Tokio runtime beside your app.
 ## Other languages
 
 Generate a client from the [OpenAPI document](../crates/rustmesh-server/openapi.yaml), or call
-the [accounts](accounts.md) and [saved data](storage.md) APIs directly.
+the [accounts](accounts.md) and [saved data](storage.md) APIs directly. Rooms also need the
+[WebSocket protocol](rooms.md#protocol).

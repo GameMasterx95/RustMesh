@@ -14,6 +14,8 @@
 //!
 //! Calls must run inside a Tokio runtime. A [`RustMesh`] is cheap to clone, and clones
 //! share the session.
+mod room;
+
 use chrono::{DateTime, Utc};
 use reqwest::Method;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -25,6 +27,8 @@ use std::{
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+pub use room::{Event, NewRoom, Room, RoomInfo, RoomPlayer, Target, Update};
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The server refused. Match on `code`, which is stable; see the API docs.
@@ -32,6 +36,9 @@ pub enum Error {
     Api { status: u16, code: String, message: String, retry_after: Option<u64> },
     #[error("the server did not answer: {0}")]
     Offline(#[from] reqwest::Error),
+    /// A room could not be entered, or the connection to it was lost.
+    #[error("room connection ended: {0}")]
+    Room(String),
     #[error("not signed in")]
     NotSignedIn,
     #[error("the value is not what was expected: {0}")]
@@ -44,7 +51,7 @@ impl Error {
     /// The server's error code, if it answered with one.
     pub fn code(&self) -> Option<&str> {
         match self {
-            Self::Api { code, .. } => Some(code),
+            Self::Api { code, .. } | Self::Room(code) => Some(code),
             _ => None,
         }
     }
@@ -526,6 +533,48 @@ impl RustMesh {
     /// The project's public objects. `owner` is ignored.
     pub async fn list_data<T: DeserializeOwned>(&self, options: List) -> Result<Page<T>> {
         self.page("/data", List { owner: Owner::Me, ..options }).await
+    }
+
+    // Rooms --------------------------------------------------------------------------
+
+    /// Creates a room and enters it as its host.
+    pub async fn create_room(&self, options: &NewRoom) -> Result<Room> {
+        self.enter_room("/rooms", serde_json::to_value(options)?).await
+    }
+
+    pub async fn join_room(&self, id: Uuid, password: Option<&str>) -> Result<Room> {
+        self.enter_room("/rooms/join", json!({ "room": id, "password": password })).await
+    }
+
+    pub async fn join_room_by_code(&self, code: &str, password: Option<&str>) -> Result<Room> {
+        self.enter_room("/rooms/join", json!({ "code": code, "password": password })).await
+    }
+
+    /// Public rooms that can be entered, newest first. With `metadata`, only those whose
+    /// metadata contains all of it.
+    pub async fn list_rooms(&self, metadata: Option<&Value>) -> Result<Vec<RoomInfo>> {
+        let query: Vec<_> = metadata.map(|m| ("where", m.to_string())).into_iter().collect();
+        let mut v = self.call(Method::GET, "/rooms", &query, None).await?;
+        Ok(serde_json::from_value(v["rooms"].take())?)
+    }
+
+    async fn enter_room(&self, path: &str, body: Value) -> Result<Room> {
+        #[derive(Deserialize)]
+        struct Entry {
+            ticket: String,
+            server: Option<String>,
+        }
+        let entry: Entry =
+            serde_json::from_value(self.call(Method::POST, path, &[], Some(body)).await?)?;
+        let base = match entry.server {
+            Some(server) => {
+                let (_, rest) = self.0.base.split_once("/v1/").unwrap_or_default();
+                format!("{}/v1/{rest}", server.trim_end_matches('/'))
+            }
+            None => self.0.base.clone(),
+        };
+        let url = format!("{}/rooms/socket", base.replacen("http", "ws", 1));
+        Room::open(url, &entry.ticket).await
     }
 
     async fn page<T: DeserializeOwned>(&self, path: &str, o: List) -> Result<Page<T>> {

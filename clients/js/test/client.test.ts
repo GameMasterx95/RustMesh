@@ -2,11 +2,11 @@
 // scripts/test.sh takes care of both.
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdtempSync } from "node:fs";
-import { createServer } from "node:net";
+import { type Socket, connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { type KeyValueStore, RustMesh, RustMeshError } from "../src/index";
+import { type KeyValueStore, type Room, type RoomEvents, RustMesh, RustMeshError } from "../src/index";
 
 const root = join(import.meta.dirname, "../../..");
 const PASSWORD = "a-good-password";
@@ -187,4 +187,125 @@ test("explains mistakes", async () => {
   const nowhere = new RustMesh({ url: "http://127.0.0.1:9", project, store: new Store() });
   await expect(nowhere.auth.guest()).rejects.toBeInstanceOf(RustMeshError);
   expect((await client().auth.methods()).methods.map((m) => m.method)).toEqual(["email", "guest"]);
+});
+
+/** A line to the server that can be cut, like a phone going through a tunnel. */
+async function tunnel() {
+  const sockets = new Set<Socket>();
+  let blocked = false;
+  const port = Number(new URL(url).port);
+  const relay = createServer((from) => {
+    if (blocked) return void from.destroy();
+    const to = connect(port, "127.0.0.1");
+    for (const [a, b] of [[from, to], [to, from]] as const) {
+      sockets.add(a);
+      a.on("error", () => {}).on("close", () => b.destroy()).pipe(b);
+    }
+  });
+  await new Promise<void>((r) => relay.listen(0, "127.0.0.1", r));
+  return {
+    url: `http://127.0.0.1:${(relay.address() as { port: number }).port}`,
+    cut(block = false) {
+      blocked = block;
+      for (const s of sockets) s.destroy();
+      sockets.clear();
+    },
+    stop: () => relay.close(),
+  };
+}
+
+const once = <E extends keyof RoomEvents>(room: Room, event: E) =>
+  new Promise<RoomEvents[E]>((done) => {
+    const off = room.on(event, (v) => (off(), done(v)));
+  });
+async function guest(at = url) {
+  const mesh = new RustMesh({ url: at, project, store: new Store() });
+  await mesh.auth.guest();
+  return mesh;
+}
+
+test("two players meet in a room and talk", async () => {
+  const [ana, leo] = [await guest(), await guest()];
+  await ana.players.update({ display_name: "Ana" });
+  const a = await ana.rooms.create({ name: "Duel", max_players: 2, metadata: { map: "ice" } });
+  expect([a.isHost, a.me.name]).toEqual([true, "Ana"]);
+  expect((await leo.rooms.list({ where: { map: "ice" } })).map((r) => r.id)).toEqual([a.info.id]);
+  const joined = once(a, "join");
+  const l = await leo.rooms.join({ code: a.info.code.toLowerCase() });
+  expect((await joined).slot).toBe(l.slot);
+  expect([l.players.size, l.isHost, a.info.players]).toEqual([2, false, 2]);
+  await expect((await guest()).rooms.join(a.info.id)).rejects.toEqual(fails("room_full"));
+
+  let got = once(a, "message");
+  l.send(7, { x: 1.5 });
+  const m = await got;
+  expect([m.op, m.from, m.json()]).toEqual([7, l.slot, { x: 1.5 }]);
+  got = once(l, "message");
+  a.send(8, new Float32Array([1, 2]), l.slot);
+  const raw = (await got).data;
+  expect([...new Float32Array(raw.slice().buffer)]).toEqual([1, 2]);
+
+  const refused = once(l, "error");
+  l.setState({ score: 1 });
+  expect((await refused).code).toBe("not_host");
+  const changed = once(l, "state");
+  a.setState({ score: 3 });
+  await changed;
+  expect(l.state).toEqual({ score: 3 });
+
+  const host = once(l, "host");
+  a.leave();
+  expect((await host).slot).toBe(l.slot);
+  expect([l.isHost, l.players.size, a.status, a.send(1)]).toEqual([true, 1, "closed", false]);
+  l.leave();
+});
+
+test("a player who loses the connection returns to the same place", async () => {
+  const line = await tunnel();
+  const [ana, leo] = [await guest(), await guest(line.url)];
+  const a = await ana.rooms.create();
+  const l = await leo.rooms.join(a.info.id);
+  const slot = l.slot;
+  const [away, reconnecting] = [once(a, "player"), once(l, "reconnecting")];
+  line.cut(true);
+  await reconnecting;
+  expect((await away).connected).toBe(false);
+  expect(l.send(1)).toBe(false);
+  a.setState({ round: 2 });
+  const [back, reconnected] = [once(a, "player"), once(l, "reconnected")];
+  line.cut(false);
+  await reconnected;
+  expect((await back).connected).toBe(true);
+  expect([l.slot, l.state.round, l.status]).toEqual([slot, 2, "connected"]);
+  const got = once(a, "message");
+  l.send(5, "hello");
+  expect((await got).json()).toBe("hello");
+  // Twice, to be sure that the way back can be used again.
+  const again = once(l, "reconnected");
+  line.cut(false);
+  await again;
+  a.leave();
+  l.leave();
+  line.stop();
+});
+
+test("says why a room ended", async () => {
+  const [ana, leo] = [await guest(), await guest()];
+  const a = await ana.rooms.create({ reconnect_seconds: 1, password: "x" });
+  await expect(leo.rooms.join(a.info.id)).rejects.toEqual(fails("wrong_room_password"));
+  const l = await leo.rooms.join({ room: a.info.id, password: "x" });
+  let ended = once(l, "close");
+  a.kick(l.slot);
+  expect(await ended).toBe("kicked");
+  await expect(leo.rooms.join({ room: a.info.id, password: "x" })).rejects.toEqual(fails("kicked"));
+  ended = once(a, "close");
+  await ana.auth.logout();
+  expect(await ended).toBe("signed_out");
+
+  const line = await tunnel();
+  const alone = await (await guest(line.url)).rooms.create({ reconnect_seconds: 1 });
+  ended = once(alone, "close");
+  line.cut(true);
+  expect(await ended).toBe("lost");
+  line.stop();
 });
